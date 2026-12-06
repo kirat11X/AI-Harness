@@ -1,0 +1,12 @@
+.git
+.gitignore
+/target
+/src-tauri/target
+/src-tauri/resources
+/release
+/src-ui/node_modules
+/src-ui/dist
+/src-ui/*.tsbuildinfo
+*.log
+.env
+.env.*

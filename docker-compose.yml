@@ -1,0 +1,53 @@
+services:
+  # Local Lossless Router (Ollama + qwen2.5:3b)
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ai-harness-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_NUM_GPU=${OLLAMA_NUM_GPU:-0}
+    restart: unless-stopped
+
+  # Linux Build & Test Environment for AI Harness
+  ai-harness:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-harness:latest
+    container_name: ai-harness-app
+    depends_on:
+      - ollama
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      - OLLAMA_HOST=http://ollama:11434
+    volumes:
+      - harness_data:/root/.harness
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    profiles:
+      - app
+
+  # Optional local Linux SSH worker for testing Remote SSH orchestration
+  ssh-worker:
+    image: ubuntu:24.04
+    container_name: ai-harness-ssh-worker
+    command: >
+      bash -lc "apt-get update &&
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server git curl ca-certificates &&
+      mkdir -p /run/sshd /root/.ssh &&
+      sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config &&
+      echo 'root:harness' | chpasswd &&
+      /usr/sbin/sshd -D"
+    ports:
+      - "2222:22"
+    volumes:
+      - ssh_workspace:/workspace
+    profiles:
+      - ssh-worker
+
+volumes:
+  ollama_data:
+  harness_data:
+  ssh_workspace:

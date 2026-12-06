@@ -1,0 +1,20 @@
+# Rust / Tauri build artifacts
+/target/
+/src-tauri/target/
+/src-tauri/resources/
+/release/
+
+# Node / Vite frontend
+/src-ui/node_modules/
+/src-ui/dist/
+/src-ui/*.tsbuildinfo
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Local environment / secrets
+.env
+.env.*

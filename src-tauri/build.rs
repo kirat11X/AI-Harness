@@ -1,0 +1,117 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn main() {
+    #[cfg(target_os = "windows")]
+    stage_windows_moonshine_ort();
+
+    tauri_build::build();
+}
+
+/// On Windows, `moonshine-sys` links dynamically against `onnxruntime.dll`
+/// (from its prebuilt archive). Windows searches the executable directory
+/// before `C:\Windows\System32`, which may contain an incompatible inbox
+/// `onnxruntime.dll`. Staging `moonshine-sys`'s DLL beside the executable
+/// ensures both `ai-harness.exe` and `cargo test` binaries load the exact
+/// matching ONNX Runtime library cleanly.
+#[cfg(target_os = "windows")]
+fn stage_windows_moonshine_ort() {
+    if env::var_os("CARGO_FEATURE_MOONSHINE_VOICE").is_none() {
+        return;
+    }
+
+    let Ok(out_dir) = env::var("OUT_DIR") else {
+        return;
+    };
+    let out_path = PathBuf::from(out_dir);
+    let Some(profile_dir) = find_profile_dir(&out_path) else {
+        return;
+    };
+
+    let build_dir = profile_dir.join("build");
+    let Some(ort_dll) = find_moonshine_ort_dll(&build_dir) else {
+        return;
+    };
+
+    let copy_if_needed = |dst_dir: &Path| {
+        if dst_dir.is_dir() {
+            let dst = dst_dir.join("onnxruntime.dll");
+            let same_size = fs::metadata(&ort_dll)
+                .ok()
+                .zip(fs::metadata(&dst).ok())
+                .is_some_and(|(a, b)| a.len() == b.len());
+            if !same_size {
+                let _ = fs::copy(&ort_dll, &dst);
+            }
+        }
+    };
+
+    copy_if_needed(&profile_dir);
+    copy_if_needed(&profile_dir.join("deps"));
+    copy_if_needed(&out_path);
+
+    // Also stage into `src-tauri/resources/` so Tauri NSIS/MSI bundles package
+    // the exact matching `onnxruntime.dll` right next to `AI Harness.exe`.
+    if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
+        let resources_dir = PathBuf::from(manifest_dir).join("resources");
+        if fs::create_dir_all(&resources_dir).is_ok() {
+            copy_if_needed(&resources_dir);
+        }
+    }
+
+    // Cargo 1.100+ places unit-test binaries under `build/<pkg>/<hash>/out/`.
+    let pkg_build_dir = build_dir.join("ai-harness");
+    if let Ok(entries) = fs::read_dir(&pkg_build_dir) {
+        for entry in entries.flatten() {
+            let candidate_out = entry.path().join("out");
+            copy_if_needed(&candidate_out);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
+    for ancestor in out_dir.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("build") {
+            return ancestor.parent().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_moonshine_ort_dll(build_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(build_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("moonshine-sys") && path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, "onnxruntime.dll") {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+        {
+            return Some(path);
+        } else if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, filename) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
