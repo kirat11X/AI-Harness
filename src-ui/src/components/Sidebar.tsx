@@ -3,6 +3,7 @@ import {
   Archive,
   CheckCircle2,
   Cpu,
+  Download,
   ExternalLink,
   FolderGit2,
   FolderPlus,
@@ -10,6 +11,7 @@ import {
   Keyboard,
   LayoutGrid,
   Mic,
+  OctagonX,
   Plus,
   RefreshCw,
   Server,
@@ -58,6 +60,8 @@ interface SidebarProps {
   voiceStatus: VoiceStatusInfo;
   voiceOpen: boolean;
   onToggleVoice: () => void;
+  onRequestForceStop: () => void;
+  onOpenImportAccounts: () => void;
 }
 
 function shortenPath(path: string): string {
@@ -95,6 +99,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   voiceStatus,
   voiceOpen,
   onToggleVoice,
+  onRequestForceStop,
+  onOpenImportAccounts,
 }) => {
   const [addingWorkspace, setAddingWorkspace] = useState(false);
   const [newWorkspacePath, setNewWorkspacePath] = useState('');
@@ -275,15 +281,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onNewTab}
-          title="Focus Command Bar to spawn a new tab"
-          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#3b82f6] hover:bg-[#2563eb] text-white text-[11px] font-medium transition-colors cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          New Tab
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onNewTab}
+            title="Focus Command Bar to spawn a new tab"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#3b82f6] hover:bg-[#2563eb] text-white text-[11px] font-medium transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New Tab
+          </button>
+          <button
+            type="button"
+            onClick={onRequestForceStop}
+            title="Force Stop / Close AI Harness"
+            aria-label="Force Stop / Close AI Harness"
+            className="inline-flex items-center justify-center p-1.5 rounded bg-[#ef4444]/15 hover:bg-[#ef4444]/30 border border-[#ef4444]/50 text-[#f87171] hover:text-white transition-colors cursor-pointer"
+          >
+            <OctagonX className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Workspace | Settings View Switcher */}
@@ -354,7 +371,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="text"
                 value={newWorkspacePath}
                 onChange={(e) => setNewWorkspacePath(e.target.value)}
-                placeholder="C:\coding\my-repo"
+                placeholder="/home/user/projects/my-repo"
                 autoFocus
                 className="w-full px-2 py-1 rounded bg-[#0d0f12] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white placeholder-[#6b7280]"
               />
@@ -526,28 +543,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Account Profiles Section */}
         <section>
-          <div className="px-1.5 mb-2 flex items-center justify-between">
+          <div className="px-1.5 mb-2 flex items-center justify-between gap-1">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-[#9ca3af]">
               Account Profiles
             </span>
-            <button
-              type="button"
-              onClick={() => {
-                if (
-                  selectedProviderFilter !== 'all' &&
-                  providers.some((p) => p.id === selectedProviderFilter)
-                ) {
-                  setNewAccountProvider(selectedProviderFilter);
-                }
-                setAddingAccount((v) => !v);
-                setAccountError(null);
-              }}
-              className="inline-flex items-center gap-1 text-[11px] text-[#9ca3af] hover:text-white transition-colors cursor-pointer"
-            >
-              <UserPlus className="w-3 h-3" />
-              Add Account
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenImportAccounts}
+                title="Import browser Google accounts & share one Google login across web AI providers"
+                className="inline-flex items-center gap-1 text-[11px] text-[#38bdf8] hover:text-white transition-colors cursor-pointer"
+              >
+                <Download className="w-3 h-3" />
+                Import
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (
+                    selectedProviderFilter !== 'all' &&
+                    providers.some((p) => p.id === selectedProviderFilter)
+                  ) {
+                    setNewAccountProvider(selectedProviderFilter);
+                  }
+                  setAddingAccount((v) => !v);
+                  setAccountError(null);
+                }}
+                className="inline-flex items-center gap-1 text-[11px] text-[#9ca3af] hover:text-white transition-colors cursor-pointer"
+              >
+                <UserPlus className="w-3 h-3" />
+                Add
+              </button>
+            </div>
           </div>
+
+          {/* Prominent Import Google / Browser Accounts action */}
+          <button
+            type="button"
+            onClick={onOpenImportAccounts}
+            title="Scan Firefox, Chrome, Brave, Chromium & Vivaldi profiles and share one Google login across web AI providers"
+            className="mb-2 w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#38bdf8]/12 hover:bg-[#38bdf8]/22 border border-[#38bdf8]/40 text-[11px] font-medium text-[#bae6fd] hover:text-white transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+            <span className="truncate">Import from Firefox / Browsers</span>
+          </button>
 
           {/* Provider filter */}
           <div className="mb-2 flex items-center gap-1 flex-wrap px-0.5">
@@ -668,6 +707,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   className="px-2.5 py-1 rounded bg-[#3b82f6] hover:bg-[#2563eb] disabled:opacity-50 text-[11px] font-medium text-white cursor-pointer"
                 >
                   {accountBusy ? 'Creating…' : 'Create'}
+                </button>
+              </div>
+              <div className="pt-2 border-t border-[#232730]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingAccount(false);
+                    onOpenImportAccounts();
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-2 py-1 rounded bg-[#0d0f12] hover:bg-[#232730] border border-[#38bdf8]/35 text-[11px] text-[#7dd3fc] hover:text-white cursor-pointer"
+                >
+                  <Globe className="w-3 h-3 text-[#38bdf8]" />
+                  Import Google accounts from Firefox / Chrome / Brave…
                 </button>
               </div>
             </form>

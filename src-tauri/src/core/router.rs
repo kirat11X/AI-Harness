@@ -88,9 +88,13 @@ impl Default for OllamaSpanClassifier {
 
 impl OllamaSpanClassifier {
     pub fn new(ollama_url: impl Into<String>, model: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             endpoint: Arc::new(RwLock::new((ollama_url.into(), model.into()))),
-            client: reqwest::Client::new(),
+            client,
         }
     }
 
@@ -244,7 +248,7 @@ impl OllamaSpanClassifier {
         }
 
         prompt.push_str("\nAVAILABLE SSH PROJECTS:\n");
-        prompt.push_str("- local (or null): local Windows workspace\n");
+        prompt.push_str("- local (or null): local workspace\n");
         for project in available_ssh_projects {
             prompt.push_str(&format!("- {project}: remote Linux SSH worker\n"));
         }
@@ -569,7 +573,31 @@ pub fn close_span_gaps(mut spans: Vec<RouteSpan>, chunk_count: usize) -> Vec<Rou
         }
     }
 
-    spans
+    // Coalesce adjacent/overlapping spans targeting the exact same agent and SSH project
+    // so small 3B models never spawn duplicate tabs for consecutive sentences to the same agent.
+    let mut merged: Vec<RouteSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        let span_ssh = normalize_ssh_project(span.ssh_project.as_deref());
+        let should_merge = merged.last().is_some_and(|prev| {
+            prev.target == span.target
+                && normalize_ssh_project(prev.ssh_project.as_deref()) == span_ssh
+                && span.chunk_range[0] <= prev.chunk_range[1] + 1
+        });
+        if should_merge {
+            if let Some(prev) = merged.last_mut() {
+                prev.chunk_range[1] = prev.chunk_range[1].max(span.chunk_range[1]);
+                for skill in span.skills {
+                    if !prev.skills.iter().any(|existing| existing == &skill) {
+                        prev.skills.push(skill);
+                    }
+                }
+            }
+        } else {
+            merged.push(span);
+        }
+    }
+
+    merged
 }
 
 /// Reconstructs exact verbatim substrings from `raw_transcript` using the

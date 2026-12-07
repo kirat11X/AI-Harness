@@ -97,6 +97,382 @@ impl RateLimitDetector {
     }
 }
 
+/// Non-sensitive browser account metadata discovered from installed browsers'
+/// local profile catalogs (`Local State` / `profiles.ini` / `signedInUser.json`).
+/// Never reads passwords, decrypts cookies, or accesses OS keyrings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredBrowserAccount {
+    pub browser: String,
+    pub profile_name: String,
+    pub email: Option<String>,
+    pub display_label: String,
+    #[serde(default)]
+    pub is_default_browser: bool,
+}
+
+fn detect_default_browser_name() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("xdg-settings")
+            .args(["get", "default-web-browser"])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if raw.contains("firefox") {
+                    return Some("Firefox");
+                }
+                if raw.contains("brave") {
+                    return Some("Brave");
+                }
+                if raw.contains("google-chrome") || raw.contains("chrome") {
+                    return Some("Google Chrome");
+                }
+                if raw.contains("chromium") {
+                    return Some("Chromium");
+                }
+                if raw.contains("edge") {
+                    return Some("Microsoft Edge");
+                }
+                if raw.contains("vivaldi") {
+                    return Some("Vivaldi");
+                }
+                if raw.contains("zen") {
+                    return Some("Zen Browser");
+                }
+                if raw.contains("librewolf") {
+                    return Some("LibreWolf");
+                }
+            }
+        }
+    }
+    None
+}
+
+fn browser_matches_default(browser: &str, default_name: Option<&str>) -> bool {
+    let Some(def) = default_name else {
+        return false;
+    };
+    browser.eq_ignore_ascii_case(def)
+        || browser
+            .to_ascii_lowercase()
+            .starts_with(&def.to_ascii_lowercase())
+}
+
+/// Scans standard browser profile catalog files (`Local State` for Chromium-based browsers,
+/// `profiles.ini` + `signedInUser.json` for Firefox/Gecko browsers) for profile names and account emails.
+/// Does NOT decrypt cookies, read passwords, or access OS keyrings.
+pub fn discover_system_browser_accounts() -> Vec<DiscoveredBrowserAccount> {
+    let default_browser = detect_default_browser_name();
+    let mut found = Vec::new();
+    let mut seen_keys = std::collections::HashSet::<String>::new();
+
+    for (browser_name, local_state_path) in candidate_chromium_local_state_paths() {
+        if !local_state_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&local_state_path) else {
+            continue;
+        };
+        let is_default = browser_matches_default(&browser_name, default_browser);
+        for mut item in parse_chromium_local_state(&browser_name, &raw) {
+            item.is_default_browser = is_default;
+            let dedup_key = item
+                .email
+                .as_deref()
+                .map(|e| format!("email:{}:{}", item.browser.to_ascii_lowercase(), e.to_ascii_lowercase()))
+                .unwrap_or_else(|| {
+                    format!(
+                        "prof:{}:{}",
+                        item.browser.to_ascii_lowercase(),
+                        item.profile_name.to_ascii_lowercase()
+                    )
+                });
+            if seen_keys.insert(dedup_key) {
+                found.push(item);
+            }
+        }
+    }
+
+    for (browser_name, firefox_ini) in candidate_firefox_profiles_ini_paths() {
+        if !firefox_ini.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&firefox_ini) else {
+            continue;
+        };
+        let base_dir = firefox_ini.parent();
+        let is_default = browser_matches_default(&browser_name, default_browser);
+        for mut item in parse_firefox_profiles_ini_with_dir(&browser_name, &raw, base_dir) {
+            item.is_default_browser = is_default;
+            let dedup_key = item
+                .email
+                .as_deref()
+                .map(|e| format!("ffemail:{}:{}", browser_name.to_ascii_lowercase(), e.to_ascii_lowercase()))
+                .unwrap_or_else(|| {
+                    format!(
+                        "ff:{}:{}",
+                        browser_name.to_ascii_lowercase(),
+                        item.profile_name.to_ascii_lowercase()
+                    )
+                });
+            if seen_keys.insert(dedup_key) {
+                found.push(item);
+            }
+        }
+    }
+
+    // Prioritize the user's default browser first, then accounts with detected emails.
+    found.sort_by(|a, b| {
+        b.is_default_browser
+            .cmp(&a.is_default_browser)
+            .then_with(|| b.email.is_some().cmp(&a.email.is_some()))
+            .then_with(|| a.browser.to_lowercase().cmp(&b.browser.to_lowercase()))
+            .then_with(|| {
+                a.display_label
+                    .to_lowercase()
+                    .cmp(&b.display_label.to_lowercase())
+            })
+    });
+
+    found
+}
+
+fn candidate_chromium_local_state_paths() -> Vec<(String, PathBuf)> {
+    let mut paths = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    if let Some(home) = dirs::home_dir() {
+        let cfg = home.join(".config");
+        let flatpak = home.join(".var/app");
+        let entries = [
+            ("Google Chrome", cfg.join("google-chrome/Local State")),
+            ("Chromium", cfg.join("chromium/Local State")),
+            ("Brave", cfg.join("BraveSoftware/Brave-Browser/Local State")),
+            ("Microsoft Edge", cfg.join("microsoft-edge/Local State")),
+            ("Vivaldi", cfg.join("vivaldi/Local State")),
+            (
+                "Google Chrome (Flatpak)",
+                flatpak.join("com.google.Chrome/config/google-chrome/Local State"),
+            ),
+            (
+                "Brave (Flatpak)",
+                flatpak.join("com.brave.Browser/config/BraveSoftware/Brave-Browser/Local State"),
+            ),
+            (
+                "Chromium (Flatpak)",
+                flatpak.join("org.chromium.Chromium/config/chromium/Local State"),
+            ),
+        ];
+        for (name, path) in entries {
+            paths.push((name.to_string(), path));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = dirs::data_local_dir() {
+        let entries = [
+            ("Google Chrome", local_app_data.join("Google/Chrome/User Data/Local State")),
+            ("Microsoft Edge", local_app_data.join("Microsoft/Edge/User Data/Local State")),
+            ("Brave", local_app_data.join("BraveSoftware/Brave-Browser/User Data/Local State")),
+            ("Chromium", local_app_data.join("Chromium/User Data/Local State")),
+        ];
+        for (name, path) in entries {
+            paths.push((name.to_string(), path));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(app_support) = dirs::data_dir() {
+        let entries = [
+            ("Google Chrome", app_support.join("Google/Chrome/Local State")),
+            ("Brave", app_support.join("BraveSoftware/Brave-Browser/Local State")),
+            ("Microsoft Edge", app_support.join("Microsoft Edge/Local State")),
+            ("Chromium", app_support.join("Chromium/Local State")),
+        ];
+        for (name, path) in entries {
+            paths.push((name.to_string(), path));
+        }
+    }
+
+    paths
+}
+
+fn candidate_firefox_profiles_ini_paths() -> Vec<(String, PathBuf)> {
+    let mut paths = Vec::new();
+    #[cfg(target_os = "linux")]
+    if let Some(home) = dirs::home_dir() {
+        paths.push(("Firefox".to_string(), home.join(".mozilla/firefox/profiles.ini")));
+        paths.push((
+            "Firefox (Flatpak)".to_string(),
+            home.join(".var/app/org.mozilla.firefox/.mozilla/firefox/profiles.ini"),
+        ));
+        paths.push(("Zen Browser".to_string(), home.join(".zen/profiles.ini")));
+        paths.push(("LibreWolf".to_string(), home.join(".librewolf/profiles.ini")));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(roaming) = dirs::data_dir() {
+        paths.push(("Firefox".to_string(), roaming.join("Mozilla/Firefox/profiles.ini")));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(app_support) = dirs::data_dir() {
+        paths.push(("Firefox".to_string(), app_support.join("Firefox/profiles.ini")));
+    }
+    paths
+}
+
+pub(crate) fn parse_chromium_local_state(
+    browser: &str,
+    raw_json: &str,
+) -> Vec<DiscoveredBrowserAccount> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(cache) = val
+        .get("profile")
+        .and_then(|p| p.get("info_cache"))
+        .and_then(|c| c.as_object())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (dir_key, entry) in cache {
+        let email = entry
+            .get("user_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.contains('@'))
+            .map(ToString::to_string);
+        let gaia_name = entry
+            .get("gaia_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(dir_key.as_str());
+
+        let display_label = if let Some(ref em) = email {
+            em.clone()
+        } else if let Some(gn) = gaia_name {
+            gn.to_string()
+        } else {
+            format!("{browser} ({name})")
+        };
+
+        out.push(DiscoveredBrowserAccount {
+            browser: browser.to_string(),
+            profile_name: name.to_string(),
+            email,
+            display_label,
+            is_default_browser: false,
+        });
+    }
+    out
+}
+
+fn read_firefox_signed_in_email(profile_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(profile_dir.join("signedInUser.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("accountData")
+        .and_then(|a| a.get("email"))
+        .and_then(|e| e.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('@'))
+        .map(ToString::to_string)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_firefox_profiles_ini(raw_ini: &str) -> Vec<DiscoveredBrowserAccount> {
+    parse_firefox_profiles_ini_with_dir("Firefox", raw_ini, None)
+}
+
+pub(crate) fn parse_firefox_profiles_ini_with_dir(
+    browser: &str,
+    raw_ini: &str,
+    base_dir: Option<&Path>,
+) -> Vec<DiscoveredBrowserAccount> {
+    let mut out = Vec::new();
+    let mut in_profile_section = false;
+    let mut current_name: Option<String> = None;
+    let mut current_path: Option<String> = None;
+    let mut is_relative = true;
+
+    let flush = |name: &mut Option<String>,
+                 path_val: &mut Option<String>,
+                 rel: &mut bool,
+                 out: &mut Vec<DiscoveredBrowserAccount>| {
+        let Some(n) = name.take() else {
+            *path_val = None;
+            *rel = true;
+            return;
+        };
+        let p = path_val.take();
+        let was_rel = *rel;
+        *rel = true;
+
+        let trimmed = n.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        let email = p.and_then(|rel_or_abs| {
+            let resolved = if was_rel {
+                base_dir?.join(rel_or_abs.trim())
+            } else {
+                PathBuf::from(rel_or_abs.trim())
+            };
+            read_firefox_signed_in_email(&resolved)
+        });
+
+        let display_label = email
+            .clone()
+            .unwrap_or_else(|| format!("{browser} ({trimmed})"));
+
+        out.push(DiscoveredBrowserAccount {
+            browser: browser.to_string(),
+            profile_name: trimmed.to_string(),
+            email,
+            display_label,
+            is_default_browser: false,
+        });
+    };
+
+    for line in raw_ini.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            flush(
+                &mut current_name,
+                &mut current_path,
+                &mut is_relative,
+                &mut out,
+            );
+            in_profile_section = trimmed.starts_with("[Profile");
+            continue;
+        }
+        if in_profile_section {
+            if let Some(rest) = trimmed.strip_prefix("Name=") {
+                current_name = Some(rest.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("Path=") {
+                current_path = Some(rest.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("IsRelative=") {
+                is_relative = rest.trim() != "0";
+            }
+        }
+    }
+    flush(
+        &mut current_name,
+        &mut current_path,
+        &mut is_relative,
+        &mut out,
+    );
+    out
+}
+
 /// Manages isolated account profile directories and persists metadata to `profiles.json`.
 #[derive(Debug, Clone)]
 pub struct ProfileManager {
@@ -314,9 +690,82 @@ impl ProfileManager {
             .find(|p| {
                 p.provider_id == provider_id
                     && p.status == ProfileStatus::Ready
-                    && exclude_profile_id.map_or(true, |ex| p.id != ex)
+                    && exclude_profile_id.is_none_or(|ex| p.id != ex)
             })
             .cloned()
+    }
+
+    /// Computes and ensures the shared WebKit/WebView session directory for a named
+    /// Google/SSO account (e.g. `personal@gmail.com`) so all web providers reuse one login.
+    pub fn shared_browser_dir(&self, account_label: &str) -> Result<PathBuf> {
+        let sanitized = sanitize_segment(account_label);
+        if sanitized.is_empty() {
+            return Err(anyhow!(
+                "Shared browser account label '{}' yields an empty identifier",
+                account_label
+            ));
+        }
+        let dir = self.root_dir.join(format!("shared-browser-{sanitized}"));
+        fs::create_dir_all(&dir).with_context(|| {
+            format!(
+                "Failed to create shared browser session directory '{}'",
+                dir.display()
+            )
+        })?;
+        Ok(dir)
+    }
+
+    /// Creates or updates a provider profile backed by `shared_dir` so multiple web research
+    /// providers share one persistent Google/SSO login session.
+    pub fn upsert_shared_profile(
+        &mut self,
+        provider_id: &str,
+        account_label: &str,
+        env_var_name: &str,
+        shared_dir: &Path,
+    ) -> Result<AccountProfile> {
+        let provider_sanitized = sanitize_segment(provider_id);
+        let account_sanitized = sanitize_segment(account_label);
+        if provider_sanitized.is_empty() || account_sanitized.is_empty() {
+            return Err(anyhow!(
+                "Invalid provider ('{provider_id}') or account label ('{account_label}')"
+            ));
+        }
+        fs::create_dir_all(shared_dir).with_context(|| {
+            format!(
+                "Failed to create shared profile directory '{}'",
+                shared_dir.display()
+            )
+        })?;
+
+        let id = format!("{provider_sanitized}-{account_sanitized}");
+        let label = account_label.trim().to_string();
+
+        if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == id) {
+            existing.label = label;
+            existing.config_dir = shared_dir.to_path_buf();
+            existing.status = ProfileStatus::Ready;
+            let cloned = existing.clone();
+            self.save()?;
+            return Ok(cloned);
+        }
+
+        let profile = AccountProfile {
+            id,
+            provider_id: provider_id.to_string(),
+            label,
+            config_dir: shared_dir.to_path_buf(),
+            env_var_name: env_var_name.to_string(),
+            status: ProfileStatus::Ready,
+            last_limited_at: None,
+            requests_count: 0,
+        };
+        self.profiles.push(profile.clone());
+        if let Err(err) = self.save() {
+            self.profiles.pop();
+            return Err(err);
+        }
+        Ok(profile)
     }
 
     fn metadata_path(root_dir: &Path) -> PathBuf {
@@ -482,5 +931,49 @@ mod tests {
             .expect("create default codex profile");
         assert_eq!(default_codex.id, "codex-default");
         assert_eq!(default_codex.label, "default");
+    }
+
+    #[test]
+    fn browser_account_discovery_and_shared_profiles_work() {
+        let chrome_local_state = r#"{
+            "profile": {
+                "info_cache": {
+                    "Default": {
+                        "name": "Personal",
+                        "gaia_name": "Alex",
+                        "user_name": "alex@gmail.com"
+                    },
+                    "Profile 1": {
+                        "name": "Work",
+                        "user_name": "alex@company.com"
+                    }
+                }
+            }
+        }"#;
+        let discovered = parse_chromium_local_state("Google Chrome", chrome_local_state);
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered
+            .iter()
+            .any(|a| a.email.as_deref() == Some("alex@gmail.com")));
+
+        let firefox_ini = "[Profile0]\nName=default-release\nIsRelative=1\n";
+        let ff = parse_firefox_profiles_ini(firefox_ini);
+        assert_eq!(ff.len(), 1);
+        assert_eq!(ff[0].profile_name, "default-release");
+
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let mut manager =
+            ProfileManager::new(temp_dir.path().to_path_buf()).expect("init profile manager");
+        let shared_dir = manager
+            .shared_browser_dir("alex@gmail.com")
+            .expect("create shared dir");
+        let p1 = manager
+            .upsert_shared_profile("browser:chatgpt", "alex@gmail.com", "XDG", &shared_dir)
+            .expect("upsert chatgpt");
+        let p2 = manager
+            .upsert_shared_profile("browser:gemini", "alex@gmail.com", "XDG", &shared_dir)
+            .expect("upsert gemini");
+        assert_eq!(p1.config_dir, shared_dir);
+        assert_eq!(p2.config_dir, shared_dir);
     }
 }

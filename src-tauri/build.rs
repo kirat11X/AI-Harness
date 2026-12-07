@@ -1,5 +1,8 @@
+#[cfg(target_os = "windows")]
 use std::env;
+#[cfg(target_os = "windows")]
 use std::fs;
+#[cfg(target_os = "windows")]
 use std::path::{Path, PathBuf};
 
 fn main() {

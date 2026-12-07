@@ -16,7 +16,9 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_sql::{Migration, MigrationKind};
 
 use crate::config::{AppSettings, SettingsStore, SshHostConfig};
-use crate::core::profile::{AccountProfile, ProfileManager};
+use crate::core::profile::{
+    discover_system_browser_accounts, AccountProfile, DiscoveredBrowserAccount, ProfileManager,
+};
 use crate::core::router::{LocalRouter, RoutedTask};
 use crate::core::runner::{
     ApiProviderConfig, BrowserHost, BrowserLaunchRequest, BrowserProviderConfig, ProviderConfig,
@@ -24,7 +26,7 @@ use crate::core::runner::{
 use crate::core::vault::{
     GitHubBulkImportResponse, GitHubVaultSource, SkillVault, VaultItem, VaultItemMeta, VaultKind,
 };
-use crate::core::voice::VoiceModelCatalogItem;
+use crate::core::voice::{pcm_rms, VoiceModelCatalogItem};
 use crate::core::{EventSink, LimitReachedEvent, TabStatus};
 use crate::orchestrator::{
     Orchestrator, ProviderInfo, RouteAndSpawnResult, SshTestResult, TabInfo, VoiceStatusInfo,
@@ -49,6 +51,163 @@ struct VoiceStatePayload {
     recording: bool,
     transcript: Option<String>,
     error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct VoicePartialPayload {
+    text: Option<String>,
+    audio_level: f32,
+    recording: bool,
+}
+
+struct LiveVoiceStreamState {
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl LiveVoiceStreamState {
+    fn new() -> Self {
+        Self {
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    fn current(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn stop_live_voice_stream(app: &AppHandle) {
+    let _ = app.state::<LiveVoiceStreamState>().next_generation();
+    let _ = app.emit(
+        "voice:partial",
+        VoicePartialPayload {
+            text: None,
+            audio_level: 0.0,
+            recording: false,
+        },
+    );
+}
+
+fn start_live_voice_stream(app: AppHandle) {
+    let my_gen = app.state::<LiveVoiceStreamState>().next_generation();
+
+    // Fast mic level meter loop (every 100 ms) so the user immediately sees mic activity.
+    let level_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+            if level_app.state::<LiveVoiceStreamState>().current() != my_gen {
+                break;
+            }
+            let orch = level_app.state::<Orchestrator>();
+            if !orch.voice_status().recording {
+                break;
+            }
+            let level = orch.voice_recent_audio_level();
+            let _ = level_app.emit(
+                "voice:partial",
+                VoicePartialPayload {
+                    text: None,
+                    audio_level: level,
+                    recording: true,
+                },
+            );
+        }
+    });
+
+    // Real-time incremental transcription loop: transcribes snapshots while speaking.
+    tauri::async_runtime::spawn(async move {
+        let mut last_sample_count: usize = 0;
+        let mut last_emitted_text = String::new();
+        let mut speech_detected = false;
+
+        loop {
+            let tick_ms = {
+                let status = app.state::<Orchestrator>().voice_status();
+                if !status.recording {
+                    break;
+                }
+                match status.engine {
+                    crate::config::VoiceEngineKind::Moonshine => 450,
+                    crate::config::VoiceEngineKind::WhisperLarge => 900,
+                    crate::config::VoiceEngineKind::Api => 1200,
+                }
+            };
+
+            tokio::time::sleep(Duration::from_millis(tick_ms)).await;
+            if app.state::<LiveVoiceStreamState>().current() != my_gen {
+                break;
+            }
+
+            let (pcm, level, is_api) = {
+                let orch = app.state::<Orchestrator>();
+                let status = orch.voice_status();
+                if !status.recording {
+                    break;
+                }
+                let Ok((pcm, level)) = orch.voice_snapshot_recording() else {
+                    continue;
+                };
+                (
+                    pcm,
+                    level,
+                    status.engine == crate::config::VoiceEngineKind::Api,
+                )
+            };
+
+            // Need at least 0.4s of audio and at least 0.25s of new audio since last pass.
+            if pcm.len() < 6_400 || pcm.len().saturating_sub(last_sample_count) < 4_000 {
+                continue;
+            }
+
+            // Avoid transcribing initial silence before the user speaks.
+            if !speech_detected {
+                if pcm_rms(&pcm) < 0.002 {
+                    continue;
+                }
+                speech_detected = true;
+            }
+
+            last_sample_count = pcm.len();
+
+            // Cloud REST endpoints (e.g. Sarvam) cap single requests at 30s.
+            let slice: &[f32] = if is_api && pcm.len() > 28 * 16_000 {
+                &pcm[pcm.len() - 28 * 16_000..]
+            } else {
+                &pcm
+            };
+
+            let orch = app.state::<Orchestrator>();
+            match orch.voice_transcribe_live_snapshot(slice).await {
+                Ok(text) => {
+                    if app.state::<LiveVoiceStreamState>().current() != my_gen {
+                        break;
+                    }
+                    if !text.is_empty() && text != last_emitted_text {
+                        last_emitted_text = text.clone();
+                        let _ = app.emit(
+                            "voice:partial",
+                            VoicePartialPayload {
+                                text: Some(text),
+                                audio_level: level,
+                                recording: true,
+                            },
+                        );
+                    }
+                }
+                Err(_) => {
+                    // Live preview errors are non-fatal; final stop_and_transcribe reports errors cleanly.
+                }
+            }
+        }
+    });
 }
 
 #[derive(Clone, Serialize)]
@@ -457,7 +616,11 @@ async fn pick_local_folder(
         {
             pick_folder_native(parent_hwnd, initial_dir)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            pick_folder_linux(initial_dir)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = initial_dir;
             Ok(None)
@@ -465,6 +628,364 @@ async fn pick_local_folder(
     })
     .await
     .map_err(|e| format!("Folder picker failed: {e}"))?
+}
+
+#[cfg(target_os = "linux")]
+fn pick_folder_linux(initial_dir: Option<String>) -> Result<Option<String>, String> {
+    use std::path::Path;
+    use std::process::Command;
+
+    let start_dir = initial_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(ToString::to_string)
+        .or_else(|| dirs::home_dir().map(|p| p.to_string_lossy().into_owned()));
+
+    // Prefer `zenity` (installed by default on Fedora/GNOME), with `kdialog` fallback for KDE.
+    let mut zenity = Command::new("zenity");
+    zenity
+        .arg("--file-selection")
+        .arg("--directory")
+        .arg("--title=Select Local Workspace Folder");
+    if let Some(ref dir) = start_dir {
+        let with_slash = if dir.ends_with('/') {
+            dir.clone()
+        } else {
+            format!("{dir}/")
+        };
+        zenity.arg(format!("--filename={with_slash}"));
+    }
+
+    match zenity.output() {
+        Ok(out) => {
+            if out.status.success() {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if picked.is_empty() { None } else { Some(picked) });
+            }
+            // Exit status 1 or 5 means the user cancelled or closed the dialog.
+            return Ok(None);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("Failed to launch zenity folder picker: {err}")),
+    }
+
+    let mut kdialog = Command::new("kdialog");
+    kdialog.arg("--getexistingdirectory");
+    if let Some(ref dir) = start_dir {
+        kdialog.arg(dir);
+    } else {
+        kdialog.arg(".");
+    }
+    match kdialog.output() {
+        Ok(out) => {
+            if out.status.success() {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                Ok(if picked.is_empty() { None } else { Some(picked) })
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => Err(format!(
+            "No native folder picker found (tried zenity and kdialog): {err}. Use the keyboard button next to Add to type a path."
+        )),
+    }
+}
+
+#[tauri::command]
+async fn get_default_workdir() -> Result<String, String> {
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.is_dir() && cwd.as_os_str() != "/" {
+            return Ok(cwd.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        return Ok(home.to_string_lossy().into_owned());
+    }
+    Ok(".".to_string())
+}
+
+#[tauri::command]
+async fn kill_all_tabs(orch: State<'_, Orchestrator>) -> Result<(), String> {
+    orch.kill_all_tabs().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn force_shutdown(app: AppHandle, orch: State<'_, Orchestrator>) -> Result<(), String> {
+    orch.kill_all_tabs().await;
+    // Close any open webview windows first.
+    for (_label, win) in app.webview_windows() {
+        let _ = win.close();
+    }
+    // Guarantee forceful termination even if a native WebKit/PTY thread lingers.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(250));
+        std::process::exit(0);
+    });
+    app.exit(0);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StoredSshKeyInfo {
+    name: String,
+    path: String,
+    size_bytes: u64,
+}
+
+fn ssh_keys_dir() -> Result<std::path::PathBuf> {
+    let dir = crate::core::harness_home_dir().join("ssh_keys");
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create SSH keys directory '{}'", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn sanitize_ssh_key_filename(raw: &str) -> Result<String> {
+    let base = std::path::Path::new(raw.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim();
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            cleaned.push(ch);
+        } else {
+            cleaned.push('_');
+        }
+    }
+    let cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(anyhow!("Invalid SSH key filename '{raw}'"));
+    }
+    Ok(cleaned)
+}
+
+fn store_ssh_key_bytes_in_dir(
+    dir: &std::path::Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<StoredSshKeyInfo> {
+    if bytes.is_empty() {
+        return Err(anyhow!("SSH key file is empty"));
+    }
+    let safe_name = sanitize_ssh_key_filename(file_name)?;
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let dst = dir.join(&safe_name);
+    std::fs::write(&dst, bytes)
+        .with_context(|| format!("Failed to write SSH key '{}'", dst.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)).with_context(
+            || format!("Failed to chmod 600 on SSH key '{}'", dst.display()),
+        )?;
+    }
+
+    Ok(StoredSshKeyInfo {
+        name: safe_name,
+        path: dst.to_string_lossy().into_owned(),
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+fn list_keys_in_dir(dir: &std::path::Path) -> Result<Vec<StoredSshKeyInfo>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push(StoredSshKeyInfo {
+            name,
+            path: path.to_string_lossy().into_owned(),
+            size_bytes,
+        });
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    Ok(out)
+}
+
+#[tauri::command]
+async fn list_stored_ssh_keys() -> Result<Vec<StoredSshKeyInfo>, String> {
+    let dir = ssh_keys_dir().map_err(err_str)?;
+    list_keys_in_dir(&dir).map_err(err_str)
+}
+
+#[tauri::command]
+async fn import_ssh_key_content(
+    file_name: String,
+    content: String,
+) -> Result<StoredSshKeyInfo, String> {
+    let dir = ssh_keys_dir().map_err(err_str)?;
+    store_ssh_key_bytes_in_dir(&dir, &file_name, content.as_bytes()).map_err(err_str)
+}
+
+#[tauri::command]
+async fn delete_stored_ssh_key(name: String) -> Result<Vec<StoredSshKeyInfo>, String> {
+    let dir = ssh_keys_dir().map_err(err_str)?;
+    let safe_name = sanitize_ssh_key_filename(&name).map_err(err_str)?;
+    let target = dir.join(&safe_name);
+    if target.is_file() {
+        std::fs::remove_file(&target)
+            .map_err(|e| format!("Failed to delete SSH key '{safe_name}': {e}"))?;
+    }
+    list_keys_in_dir(&dir).map_err(err_str)
+}
+
+#[tauri::command]
+async fn pick_and_import_ssh_key() -> Result<Option<StoredSshKeyInfo>, String> {
+    tokio::task::spawn_blocking(move || -> Result<Option<StoredSshKeyInfo>, String> {
+        let picked_path: Option<String> = {
+            #[cfg(target_os = "linux")]
+            {
+                use std::process::Command;
+                let start = dirs::home_dir()
+                    .map(|p| format!("{}/", p.to_string_lossy()))
+                    .unwrap_or_else(|| "/home/".to_string());
+                let zenity = Command::new("zenity")
+                    .arg("--file-selection")
+                    .arg("--title=Select SSH Private Key (.pem / key)")
+                    .arg(format!("--filename={start}"))
+                    .arg("--file-filter=SSH Keys (*.pem *.key id_*) | *.pem *.key id_*")
+                    .arg("--file-filter=All files | *")
+                    .output();
+                match zenity {
+                    Ok(out) => {
+                        if out.status.success() {
+                            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if s.is_empty() { None } else { Some(s) }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let kdialog = Command::new("kdialog")
+                            .arg("--getopenfilename")
+                            .arg(&start)
+                            .arg("*.pem *.key *")
+                            .output()
+                            .map_err(|err| format!("Failed to open file picker: {err}"))?;
+                        if kdialog.status.success() {
+                            let s = String::from_utf8_lossy(&kdialog.stdout).trim().to_string();
+                            if s.is_empty() { None } else { Some(s) }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => return Err(format!("Failed to launch zenity file picker: {e}")),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        };
+
+        let Some(src_str) = picked_path else {
+            return Ok(None);
+        };
+        let src_path = std::path::Path::new(&src_str);
+        let bytes = std::fs::read(src_path)
+            .map_err(|e| format!("Failed to read SSH key '{}': {e}", src_path.display()))?;
+        let file_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("imported-key.pem");
+        let dir = ssh_keys_dir().map_err(err_str)?;
+        let stored = store_ssh_key_bytes_in_dir(&dir, file_name, &bytes).map_err(err_str)?;
+        Ok(Some(stored))
+    })
+    .await
+    .map_err(|e| format!("SSH key import failed: {e}"))?
+}
+
+#[tauri::command]
+async fn discover_browser_accounts() -> Result<Vec<DiscoveredBrowserAccount>, String> {
+    tokio::task::spawn_blocking(discover_system_browser_accounts)
+        .await
+        .map_err(|e| format!("Failed to scan installed browser profiles: {e}"))
+}
+
+#[tauri::command]
+async fn import_shared_browser_account(
+    orch: State<'_, Orchestrator>,
+    account_label: String,
+) -> Result<Vec<AccountProfile>, String> {
+    orch.import_shared_browser_account(&account_label)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn open_shared_google_login(
+    app: AppHandle,
+    orch: State<'_, Orchestrator>,
+    account_label: String,
+) -> Result<(), String> {
+    let label = account_label.trim();
+    if label.is_empty() {
+        return Err("Account label cannot be empty".to_string());
+    }
+    // Ensure all web research providers are linked to this shared session directory.
+    let _ = orch
+        .import_shared_browser_account(label)
+        .map_err(err_str)?;
+    let shared_dir = orch.shared_browser_session_dir(label).map_err(err_str)?;
+
+    let sanitized: String = label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let window_label = format!("google-sso-{}", sanitized.trim_matches('-'));
+
+    if let Some(existing) = app.get_webview_window(&window_label) {
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let url: tauri::Url = "https://accounts.google.com"
+        .parse()
+        .map_err(|e| format!("Invalid Google sign-in URL: {e}"))?;
+    let banner_script = r##"(function() {
+  function showBanner() {
+    if (!document.body || document.getElementById("ai-harness-sso-banner")) return;
+    const b = document.createElement("div");
+    b.id = "ai-harness-sso-banner";
+    b.textContent = "AI Harness: Sign in to Google once — shared across ChatGPT, Claude, Gemini, Perplexity, Kimi & Qwen";
+    b.style.cssText = "position:fixed;top:10px;right:14px;z-index:2147483647;padding:8px 14px;border-radius:8px;background:rgba(17,24,39,0.94);color:#f9fafb;border:1px solid rgba(56,189,248,0.55);font:500 12px system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.35);pointer-events:none;";
+    document.body.appendChild(b);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showBanner);
+  else showBanner();
+})();"##;
+
+    WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(url))
+        .title(format!("AI Harness — Google Sign-In ({label})"))
+        .inner_size(980.0, 760.0)
+        .data_directory(shared_dir)
+        .initialization_script(banner_script)
+        .build()
+        .map_err(|e| format!("Failed to open Google sign-in window: {e}"))?;
+
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -566,6 +1087,7 @@ async fn preview_route(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn route_and_spawn(
     app: AppHandle,
     orch: State<'_, Orchestrator>,
@@ -602,6 +1124,18 @@ async fn write_tab_input(
     data: String,
 ) -> Result<(), String> {
     orch.write_tab_input(&tab_id, data.as_bytes())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn send_prompt_to_tab(
+    orch: State<'_, Orchestrator>,
+    tab_id: String,
+    prompt: String,
+    skills: Vec<String>,
+) -> Result<TabInfo, String> {
+    orch.send_prompt_to_tab(&tab_id, &prompt, skills)
         .await
         .map_err(err_str)
 }
@@ -774,12 +1308,18 @@ async fn voice_status(orch: State<'_, Orchestrator>) -> Result<VoiceStatusInfo, 
 }
 
 #[tauri::command]
-async fn voice_start(orch: State<'_, Orchestrator>) -> Result<(), String> {
-    orch.voice_start().map_err(err_str)
+async fn voice_start(app: AppHandle, orch: State<'_, Orchestrator>) -> Result<(), String> {
+    orch.voice_start().map_err(err_str)?;
+    start_live_voice_stream(app);
+    Ok(())
 }
 
 #[tauri::command]
-async fn voice_stop_and_transcribe(orch: State<'_, Orchestrator>) -> Result<String, String> {
+async fn voice_stop_and_transcribe(
+    app: AppHandle,
+    orch: State<'_, Orchestrator>,
+) -> Result<String, String> {
+    stop_live_voice_stream(&app);
     orch.voice_stop_and_transcribe().await.map_err(err_str)
 }
 
@@ -793,6 +1333,7 @@ async fn voice_stop_and_route(
     direct_target: Option<String>,
     skills: Vec<String>,
 ) -> Result<VoiceRouteResponse, String> {
+    stop_live_voice_stream(&app);
     let (transcript, routed) = orch
         .voice_stop_and_route(
             std::path::PathBuf::from(workdir),
@@ -930,6 +1471,7 @@ pub fn run() {
                         if !orch.voice_status().recording {
                             match orch.voice_start() {
                                 Ok(()) => {
+                                    start_live_voice_stream(app.clone());
                                     let _ = app.emit(
                                         "voice:state",
                                         VoiceStatePayload {
@@ -954,6 +1496,7 @@ pub fn run() {
                     }
                     ShortcutState::Released => {
                         if app.state::<Orchestrator>().voice_status().recording {
+                            stop_live_voice_stream(app);
                             let app_handle = app.clone();
                             tauri::async_runtime::spawn(async move {
                                 let res = app_handle
@@ -1009,6 +1552,7 @@ pub fn run() {
                 event_sink,
             )?;
             app.manage(orchestrator);
+            app.manage(LiveVoiceStreamState::new());
 
             if let Err(err) = app.global_shortcut().register(hotkey.as_str()) {
                 eprintln!(
@@ -1020,10 +1564,21 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             pick_local_folder,
+            get_default_workdir,
+            kill_all_tabs,
+            force_shutdown,
+            list_stored_ssh_keys,
+            import_ssh_key_content,
+            pick_and_import_ssh_key,
+            delete_stored_ssh_key,
+            discover_browser_accounts,
+            import_shared_browser_account,
+            open_shared_google_login,
             list_providers,
             list_tabs,
             preview_route,
             route_and_spawn,
+            send_prompt_to_tab,
             write_tab_input,
             resize_tab,
             kill_tab,
@@ -1059,4 +1614,32 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running AI Harness application");
+}
+
+#[cfg(test)]
+mod ssh_key_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn store_ssh_key_sanitizes_name_and_sets_0600_on_unix() {
+        let tmp = TempDir::new().expect("temp dir");
+        let pem = b"-----BEGIN RSA PRIVATE KEY-----\nTEST\n-----END RSA PRIVATE KEY-----\n";
+        let info = store_ssh_key_bytes_in_dir(tmp.path(), "../../aws prod.pem", pem)
+            .expect("store pem");
+        assert_eq!(info.name, "aws_prod.pem");
+        assert_eq!(info.size_bytes, pem.len() as u64);
+        assert!(std::path::Path::new(&info.path).is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&info.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let listed = list_keys_in_dir(tmp.path()).expect("list keys");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "aws_prod.pem");
+    }
 }

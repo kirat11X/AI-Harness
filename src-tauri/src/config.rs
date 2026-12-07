@@ -35,6 +35,7 @@ pub enum VoiceApiProvider {
     #[default]
     Groq,
     Openai,
+    Sarvam,
     Custom,
 }
 
@@ -55,6 +56,18 @@ impl Default for ModelSettings {
     }
 }
 
+/// A user-added persistent Cloud / Custom speech-to-text API configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomVoiceApiConfig {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub provider: VoiceApiProvider,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
 /// Voice capture, hotkey, and transcription backend settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -69,6 +82,31 @@ pub struct VoiceSettings {
     pub api_base_url: String,
     pub api_model: String,
     pub api_key: String,
+    #[serde(default)]
+    pub custom_voice_apis: Vec<CustomVoiceApiConfig>,
+    #[serde(default)]
+    pub active_voice_api_id: Option<String>,
+}
+
+impl VoiceSettings {
+    /// Resolves the active Cloud Voice API `(base_url, model, api_key)` from
+    /// `custom_voice_apis` (if `active_voice_api_id` matches) or falls back to legacy fields.
+    pub fn resolved_api_credentials(&self) -> (&str, &str, &str) {
+        if let Some(active_id) = self.active_voice_api_id.as_deref() {
+            if let Some(found) = self.custom_voice_apis.iter().find(|a| a.id == active_id) {
+                return (
+                    found.base_url.as_str(),
+                    found.model.as_str(),
+                    found.api_key.as_str(),
+                );
+            }
+        }
+        (
+            self.api_base_url.as_str(),
+            self.api_model.as_str(),
+            self.api_key.as_str(),
+        )
+    }
 }
 
 impl Default for VoiceSettings {
@@ -85,6 +123,8 @@ impl Default for VoiceSettings {
             api_base_url: "https://api.groq.com/openai/v1".to_string(),
             api_model: "whisper-large-v3-turbo".to_string(),
             api_key: String::new(),
+            custom_voice_apis: Vec::new(),
+            active_voice_api_id: None,
         }
     }
 }
@@ -128,7 +168,7 @@ impl SshHostConfig {
 }
 
 /// Top-level user-editable application settings persisted to `settings.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub models: ModelSettings,
@@ -142,19 +182,6 @@ pub struct AppSettings {
     pub custom_api_providers: Vec<ApiProviderConfig>,
     #[serde(default)]
     pub custom_browser_providers: Vec<BrowserProviderConfig>,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            models: ModelSettings::default(),
-            voice: VoiceSettings::default(),
-            ssh_hosts: Vec::new(),
-            custom_providers: Vec::new(),
-            custom_api_providers: Vec::new(),
-            custom_browser_providers: Vec::new(),
-        }
-    }
 }
 
 impl AppSettings {
@@ -297,6 +324,15 @@ mod tests {
                 api_base_url: "https://api.openai.com/v1".to_string(),
                 api_model: "whisper-1".to_string(),
                 api_key: "sk-test-secret-key".to_string(),
+                custom_voice_apis: vec![CustomVoiceApiConfig {
+                    id: "sarvam-hindi".to_string(),
+                    label: "Sarvam Hindi".to_string(),
+                    provider: VoiceApiProvider::Sarvam,
+                    base_url: "https://api.sarvam.ai/speech-to-text".to_string(),
+                    model: "saaras:v3".to_string(),
+                    api_key: "sarvam-test-key".to_string(),
+                }],
+                active_voice_api_id: Some("sarvam-hindi".to_string()),
             },
             ssh_hosts: vec![SshHostConfig {
                 id: "linux-dev".to_string(),
@@ -314,6 +350,8 @@ mod tests {
                 binary: "opencode".to_string(),
                 default_args: vec!["--model".to_string(), "sonnet".to_string()],
                 env_config_key: "OPENCODE_CONFIG_DIR".to_string(),
+                prompt_delivery: crate::core::runner::InitialPromptDelivery::PtyStdin,
+                prompt_flag: None,
             }],
             custom_api_providers: vec![ApiProviderConfig {
                 id: "openrouter".to_string(),

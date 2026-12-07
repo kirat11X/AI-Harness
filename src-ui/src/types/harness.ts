@@ -1,6 +1,8 @@
 export type RunnerKind = 'cli' | 'api' | 'browser';
 export type ProviderKind = RunnerKind;
 
+export type DispatchMode = 'router' | 'direct' | 'continue_tab';
+
 export interface ProviderInfo {
   id: string;
   target_id: string;
@@ -10,6 +12,7 @@ export interface ProviderInfo {
   env_config_key: string;
   target_url?: string | null;
   model?: string | null;
+  installed?: boolean;
 }
 
 export type ExecutionTarget =
@@ -76,6 +79,14 @@ export interface AccountProfile {
   requests_count: number;
 }
 
+export interface DiscoveredBrowserAccount {
+  browser: string;
+  profile_name: string;
+  email: string | null;
+  display_label: string;
+  is_default_browser: boolean;
+}
+
 export type VaultKind = 'skill' | 'design' | 'research';
 
 export interface VaultItemMeta {
@@ -121,11 +132,20 @@ export interface GitHubBulkImportResponse {
 
 export type VoiceEngineKind = 'moonshine' | 'whisper_large' | 'api';
 export type MoonshineArchKind = 'tiny' | 'base';
-export type VoiceApiProvider = 'groq' | 'openai' | 'custom';
+export type VoiceApiProvider = 'groq' | 'openai' | 'sarvam' | 'custom';
 
 export interface ModelSettings {
   ollama_url: string;
   router_model: string;
+}
+
+export interface CustomVoiceApiConfig {
+  id: string;
+  label: string;
+  provider: VoiceApiProvider;
+  base_url: string;
+  model: string;
+  api_key: string;
 }
 
 export interface VoiceSettings {
@@ -139,6 +159,8 @@ export interface VoiceSettings {
   api_base_url: string;
   api_model: string;
   api_key: string;
+  custom_voice_apis: CustomVoiceApiConfig[];
+  active_voice_api_id: string | null;
 }
 
 export interface SshHostConfig {
@@ -191,6 +213,12 @@ export interface SshTestResult {
   workdir_exists: boolean;
 }
 
+export interface StoredSshKeyInfo {
+  name: string;
+  path: string;
+  size_bytes: number;
+}
+
 export interface VoiceStatusInfo {
   enabled: boolean;
   recording: boolean;
@@ -240,6 +268,12 @@ export interface VoiceStateEvent {
   recording: boolean;
   transcript?: string | null;
   error?: string | null;
+}
+
+export interface VoicePartialEvent {
+  text: string | null;
+  audio_level: number;
+  recording: boolean;
 }
 
 export interface VoiceHistoryEntry {

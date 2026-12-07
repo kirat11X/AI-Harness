@@ -1411,7 +1411,7 @@ fn link_or_copy_file(src: &Path, dst: &Path) -> Result<InjectionMethod> {
                 abs_src.display()
             )
         })?;
-        return Ok(InjectionMethod::Symlink);
+        Ok(InjectionMethod::Symlink)
     }
 
     #[cfg(windows)]
@@ -1429,7 +1429,7 @@ fn link_or_copy_file(src: &Path, dst: &Path) -> Result<InjectionMethod> {
                 dst.display()
             )
         })?;
-        return Ok(InjectionMethod::Copy);
+        Ok(InjectionMethod::Copy)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -1807,7 +1807,7 @@ fn extract_vault_metadata(
     for tag in ["github", source_id]
         .into_iter()
         .map(str::to_string)
-        .chain(fm.tags.into_iter())
+        .chain(fm.tags)
     {
         let trimmed = tag.trim();
         if trimmed.is_empty() {

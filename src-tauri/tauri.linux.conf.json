@@ -1,0 +1,17 @@
+{
+  "build": {
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../src-ui"
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../src-ui"
+    }
+  },
+  "bundle": {
+    "resources": {
+      "resources/onnxruntime.dll": null
+    }
+  }
+}

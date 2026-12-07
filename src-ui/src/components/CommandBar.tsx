@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  CornerDownRight,
   Cpu,
   Eye,
   FolderOpen,
@@ -16,11 +17,15 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { VoiceModelDropdown } from './VoiceModelDropdown';
 import {
   vaultItemRef,
+  type AppSettings,
+  type DispatchMode,
   type ProviderInfo,
   type RoutedTask,
   type SshHostConfig,
+  type TabInfo,
   type VaultItemMeta,
   type VoiceStatusInfo,
 } from '../types/harness';
@@ -39,10 +44,13 @@ interface CommandBarProps {
   onOpenSshSettings: () => void;
   routerModel: string;
   providers: ProviderInfo[];
-  useRouter: boolean;
-  onUseRouterChange: (useRouter: boolean) => void;
+  dispatchMode: DispatchMode;
+  onDispatchModeChange: (mode: DispatchMode) => void;
   directTarget: string;
   onDirectTargetChange: (targetId: string) => void;
+  openTabs: TabInfo[];
+  continueTabId: string | null;
+  onContinueTabIdChange: (tabId: string) => void;
   vaultItems: VaultItemMeta[];
   selectedSkills: string[];
   onToggleSkill: (skillRef: string) => void;
@@ -52,8 +60,16 @@ interface CommandBarProps {
   dispatching: boolean;
   spawnNotice: { message: string; isFallback: boolean } | null;
   onDismissNotice: () => void;
+  settings: AppSettings;
+  onSaveSettings: (next: AppSettings) => Promise<void>;
   voiceStatus: VoiceStatusInfo;
   voiceBusy: boolean;
+  voiceAudioLevel: number;
+  liveTranscript: string;
+  voiceError: string | null;
+  onDismissVoiceError: () => void;
+  onOpenVoiceSettings: () => void;
+  onOpenQuickAddApi: () => void;
   onVoicePushToTalk: () => Promise<void>;
   tauriAvailable: boolean;
 }
@@ -72,10 +88,13 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onOpenSshSettings,
   routerModel,
   providers,
-  useRouter,
-  onUseRouterChange,
+  dispatchMode,
+  onDispatchModeChange,
   directTarget,
   onDirectTargetChange,
+  openTabs,
+  continueTabId,
+  onContinueTabIdChange,
   vaultItems,
   selectedSkills,
   onToggleSkill,
@@ -85,8 +104,16 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   dispatching,
   spawnNotice,
   onDismissNotice,
+  settings,
+  onSaveSettings,
   voiceStatus,
   voiceBusy,
+  voiceAudioLevel,
+  liveTranscript,
+  voiceError,
+  onDismissVoiceError,
+  onOpenVoiceSettings,
+  onOpenQuickAddApi,
   onVoicePushToTalk,
   tauriAvailable,
 }) => {
@@ -118,6 +145,31 @@ export const CommandBar: React.FC<CommandBarProps> = ({
     [providers]
   );
 
+  const continuableTabs = useMemo(
+    () => openTabs.filter((t) => t.status !== 'exited'),
+    [openTabs]
+  );
+
+  const selectedContinueTab = useMemo(
+    () =>
+      continuableTabs.find((t) => t.tab_id === continueTabId) ??
+      continuableTabs[0] ??
+      null,
+    [continuableTabs, continueTabId]
+  );
+
+  const isContinuingTab =
+    dispatchMode === 'continue_tab' && selectedContinueTab !== null;
+
+  const formatTabShortLabel = (tab: TabInfo) => {
+    const loc =
+      tab.execution_target?.kind === 'ssh_remote'
+        ? `SSH:${tab.ssh_host_label ?? tab.execution_target.host}`
+        : tab.workdir.split(/[\\/]/).filter(Boolean).slice(-2).join('/') ||
+          tab.workdir;
+    return `${tab.display_name} · ${loc} (${tab.profile_label})`;
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -147,13 +199,13 @@ export const CommandBar: React.FC<CommandBarProps> = ({
       {/* Top Controls Row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          {/* Mode Toggle: Lossless 3B+ Router vs Direct Target */}
+          {/* Mode Toggle: Lossless 3B+ Router vs Direct Target vs Continue Existing Tab */}
           <div className="inline-flex rounded-md bg-[#0d0f12] border border-[#232730] p-0.5">
             <button
               type="button"
-              onClick={() => onUseRouterChange(true)}
+              onClick={() => onDispatchModeChange('router')}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer ${
-                useRouter
+                dispatchMode === 'router'
                   ? 'bg-[#3b82f6] text-white'
                   : 'text-[#9ca3af] hover:text-white'
               }`}
@@ -166,18 +218,47 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onUseRouterChange(false)}
+              onClick={() => onDispatchModeChange('direct')}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer ${
-                !useRouter
+                dispatchMode === 'direct'
                   ? 'bg-[#3b82f6] text-white'
                   : 'text-[#9ca3af] hover:text-white'
               }`}
             >
               Direct Target
             </button>
+            <button
+              type="button"
+              disabled={continuableTabs.length === 0}
+              onClick={() => onDispatchModeChange('continue_tab')}
+              title={
+                continuableTabs.length === 0
+                  ? 'Open an agent tab first to send follow-ups into its existing context'
+                  : 'Send your typed or voice-dictated prompt into an already open tab (keeps the same context)'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                isContinuingTab
+                  ? 'bg-[#10b981] text-[#0d0f12] font-semibold'
+                  : 'text-[#9ca3af] hover:text-white'
+              }`}
+            >
+              <CornerDownRight className="w-3.5 h-3.5" />
+              <span>Continue Tab</span>
+              {continuableTabs.length > 0 && (
+                <span
+                  className={`px-1 rounded text-[10px] font-mono ${
+                    isContinuingTab
+                      ? 'bg-[#0d0f12]/20 text-[#0d0f12]'
+                      : 'bg-[#1a1e26] text-[#34d399]'
+                  }`}
+                >
+                  {continuableTabs.length}
+                </span>
+              )}
+            </button>
           </div>
 
-          {!useRouter && (
+          {dispatchMode === 'direct' && (
             <select
               value={directTarget}
               onChange={(e) => onDirectTargetChange(e.target.value)}
@@ -188,6 +269,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                   {groupedProviders.cli.map((p) => (
                     <option key={p.target_id} value={p.target_id}>
                       {p.target_id} — {p.display_name}
+                      {p.installed === false ? ' (not on PATH)' : ''}
                     </option>
                   ))}
                 </optgroup>
@@ -213,6 +295,43 @@ export const CommandBar: React.FC<CommandBarProps> = ({
               )}
             </select>
           )}
+
+          {isContinuingTab && selectedContinueTab && (
+            <select
+              value={selectedContinueTab.tab_id}
+              onChange={(e) => onContinueTabIdChange(e.target.value)}
+              title="Choose which open tab receives your follow-up prompt"
+              className="max-w-xs px-2.5 py-1 rounded-md bg-[#10b981]/12 border border-[#10b981]/50 focus:border-[#34d399] outline-none text-xs font-mono text-[#d1fae5]"
+            >
+              {continuableTabs.map((tab, idx) => (
+                <option
+                  key={tab.tab_id}
+                  value={tab.tab_id}
+                  className="bg-[#13161b] text-white"
+                >
+                  #{idx + 1} {formatTabShortLabel(tab)}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {/* Quick Add Custom API button */}
+          <button
+            type="button"
+            onClick={onOpenQuickAddApi}
+            title="Add a Custom API provider (paste API key & run immediately)"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#c084fc]/12 hover:bg-[#c084fc]/22 border border-[#c084fc]/40 text-xs font-medium text-[#d8b4fe] hover:text-white transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Custom API</span>
+          </button>
+
+          {/* Quick Voice-to-Text Model & Custom API Dropdown */}
+          <VoiceModelDropdown
+            settings={settings}
+            voiceStatus={voiceStatus}
+            onSaveSettings={onSaveSettings}
+          />
 
           {/* Skill / Design Context Pills Dropdown */}
           <div className="relative">
@@ -500,9 +619,52 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             }}
             onKeyDown={handleKeyDown}
             rows={3}
-            placeholder="Describe multi-paragraph tasks or route across local/SSH agents… (Ctrl+Enter to dispatch)"
-            className="w-full h-full min-h-[76px] max-h-44 px-3 py-2 rounded-lg bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs sm:text-sm font-mono text-white placeholder-[#6b7280] resize-y leading-relaxed"
+            placeholder={
+              voiceStatus.recording
+                ? 'Listening… speak now and words will appear live here'
+                : isContinuingTab && selectedContinueTab
+                  ? `Continue in ${selectedContinueTab.display_name} (same context)… (Ctrl+Enter to send)`
+                  : 'Describe multi-paragraph tasks or route across local/SSH agents… (Ctrl+Enter to dispatch)'
+            }
+            className={`w-full h-full min-h-[76px] max-h-44 px-3 py-2 rounded-lg bg-[#1a1e26] border outline-none text-xs sm:text-sm font-mono text-white placeholder-[#6b7280] resize-y leading-relaxed transition-colors ${
+              voiceStatus.recording
+                ? 'border-[#f59e0b]/75 ring-1 ring-[#f59e0b]/35 pb-7'
+                : isContinuingTab
+                  ? 'border-[#10b981]/60 focus:border-[#34d399]'
+                  : 'border-[#232730] focus:border-[#3b82f6]'
+            }`}
           />
+          {voiceStatus.recording && (
+            <div className="pointer-events-none absolute left-2.5 right-2.5 bottom-1.5 flex items-center justify-between gap-2 text-[10px]">
+              <div className="inline-flex items-center gap-2 text-[#fbbf24]">
+                <span className="inline-flex items-end gap-0.5 h-3">
+                  {[0.35, 0.7, 1.0, 0.75, 0.4].map((weight, i) => {
+                    const h = Math.max(
+                      25,
+                      Math.min(100, Math.round(voiceAudioLevel * weight * 120))
+                    );
+                    return (
+                      <span
+                        key={i}
+                        style={{ height: `${h}%` }}
+                        className="w-0.5 rounded-full bg-[#fbbf24] transition-all duration-75"
+                      />
+                    );
+                  })}
+                </span>
+                <span className="font-medium">
+                  {liveTranscript
+                    ? 'Live dictation active — typing as you speak'
+                    : 'Listening… speak into your microphone'}
+                </span>
+              </div>
+              {liveTranscript && (
+                <span className="font-mono text-[#9ca3af]">
+                  {liveTranscript.trim().split(/\s+/).length} words
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-col justify-between gap-1.5 shrink-0 w-44">
@@ -524,7 +686,11 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                 <Mic className="w-3.5 h-3.5 text-[#38bdf8]" />
               )}
               <span>
-                {voiceStatus.recording ? 'Stop & Insert' : 'Dictate'}
+                {voiceStatus.recording
+                  ? 'Stop & Insert'
+                  : voiceBusy
+                    ? 'Transcribing…'
+                    : 'Dictate'}
               </span>
             </span>
             <kbd className="text-[9px] font-mono px-1 py-0.5 rounded bg-[#0d0f12] border border-[#232730] text-[#9ca3af]">
@@ -533,25 +699,50 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           </button>
 
           <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={() => void handlePreview()}
-              disabled={previewLoading || !prompt.trim()}
-              title="Inspect lossless byte-offset routing spans before spawning"
-              className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-md bg-[#1a1e26] hover:bg-[#222732] border border-[#232730] disabled:opacity-45 text-xs font-medium text-[#d1d5db] cursor-pointer"
-            >
-              <Eye className="w-3.5 h-3.5 text-[#38bdf8]" />
-              <span>{previewLoading ? '…' : 'Preview'}</span>
-            </button>
+            {isContinuingTab ? (
+              <button
+                type="button"
+                onClick={() => onDispatchModeChange('router')}
+                title="Switch back to spawning a new tab instead of continuing the selected tab"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-md bg-[#1a1e26] hover:bg-[#222732] border border-[#232730] text-xs font-medium text-[#d1d5db] cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#3b82f6]" />
+                <span>New Tab</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handlePreview()}
+                disabled={previewLoading || !prompt.trim()}
+                title="Inspect lossless byte-offset routing spans before spawning"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-md bg-[#1a1e26] hover:bg-[#222732] border border-[#232730] disabled:opacity-45 text-xs font-medium text-[#d1d5db] cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5 text-[#38bdf8]" />
+                <span>{previewLoading ? '…' : 'Preview'}</span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => void onDispatch()}
               disabled={dispatching || !prompt.trim()}
-              className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-md bg-[#3b82f6] hover:bg-[#2563eb] disabled:opacity-45 text-xs font-semibold text-white cursor-pointer"
+              className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-md disabled:opacity-45 text-xs font-semibold cursor-pointer ${
+                isContinuingTab
+                  ? 'bg-[#10b981] hover:bg-[#059669] text-[#0d0f12]'
+                  : 'bg-[#3b82f6] hover:bg-[#2563eb] text-white'
+              }`}
             >
-              <Send className="w-3.5 h-3.5" />
-              <span>{dispatching ? 'Spawning' : 'Dispatch'}</span>
+              {isContinuingTab ? (
+                <>
+                  <CornerDownRight className="w-3.5 h-3.5" />
+                  <span>{dispatching ? 'Sending' : 'Send'}</span>
+                </>
+              ) : (
+                <>
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{dispatching ? 'Spawning' : 'Dispatch'}</span>
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -632,6 +823,32 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                 </pre>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Voice / Microphone Error Notice */}
+      {voiceError && (
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-[#ef4444]/10 border border-[#ef4444]/40 text-xs text-[#fca5a5]">
+          <span className="min-w-0 break-words">
+            <strong>Voice / Mic:</strong> {voiceError}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenVoiceSettings}
+              className="px-2 py-0.5 rounded bg-[#ef4444]/20 hover:bg-[#ef4444]/30 border border-[#ef4444]/40 text-[11px] font-medium text-white cursor-pointer"
+            >
+              Voice Settings
+            </button>
+            <button
+              type="button"
+              onClick={onDismissVoiceError}
+              className="hover:text-white cursor-pointer"
+              title="Dismiss voice error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       )}

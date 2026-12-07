@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Cpu, Globe, Laptop, Server, Terminal, X } from 'lucide-react';
+import { Cpu, Globe, Laptop, OctagonX, Plus, Server, Terminal, X } from 'lucide-react';
 import { CommandBar } from './components/CommandBar';
+import { ImportAccountsModal } from './components/ImportAccountsModal';
+import { QuickApiModal } from './components/QuickApiModal';
 import { SettingsView, type SettingsTabId } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TerminalPane } from './components/TerminalPane';
@@ -21,6 +23,7 @@ import {
   type ApiProviderConfig,
   type AppSettings,
   type BrowserProviderConfig,
+  type DispatchMode,
   type ProviderConfig,
   type ProviderInfo,
   type TabInfo,
@@ -32,7 +35,12 @@ import {
 } from './types/harness';
 
 const WORKSPACES_STORAGE_KEY = 'ai-harness.workspaces';
-const DEFAULT_WORKDIR = 'c:\\coding\\coding harness\\ai-harness';
+const LEGACY_WINDOWS_DEFAULT = 'c:\\coding\\coding harness\\ai-harness';
+const DEFAULT_WORKDIR = '/home';
+
+function isWindowsDrivePath(p: string): boolean {
+  return /^[a-zA-Z]:\\/.test(p.trim());
+}
 
 function loadInitialWorkspaces(): string[] {
   try {
@@ -79,8 +87,9 @@ export const App: React.FC = () => {
 
   // CommandBar state
   const [prompt, setPrompt] = useState('');
-  const [useRouter, setUseRouter] = useState(true);
+  const [dispatchMode, setDispatchMode] = useState<DispatchMode>('router');
   const [directTarget, setDirectTarget] = useState('cli:claude');
+  const [continueTabId, setContinueTabId] = useState<string | null>(null);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [dispatching, setDispatching] = useState(false);
   const [spawnNotice, setSpawnNotice] = useState<{
@@ -101,7 +110,36 @@ export const App: React.FC = () => {
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voiceHistory, setVoiceHistory] = useState<VoiceHistoryEntry[]>([]);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [voiceAudioLevel, setVoiceAudioLevel] = useState(0);
   const manualStopInFlightRef = useRef(false);
+  const promptRef = useRef(prompt);
+  const promptBaseBeforeVoiceRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    promptRef.current = prompt;
+  }, [prompt]);
+
+  // Keep continueTabId pointing at a live open tab, and fall back from continue_tab if none remain.
+  useEffect(() => {
+    const continuable = tabs.filter((t) => t.status !== 'exited');
+    if (continuable.length === 0) {
+      if (continueTabId !== null) setContinueTabId(null);
+      if (dispatchMode === 'continue_tab') setDispatchMode('router');
+      return;
+    }
+    if (!continueTabId || !continuable.some((t) => t.tab_id === continueTabId)) {
+      const preferred =
+        continuable.find((t) => t.tab_id === activeTabId) ?? continuable[0];
+      setContinueTabId(preferred.tab_id);
+    }
+  }, [tabs, activeTabId, continueTabId, dispatchMode]);
+
+  // Quick Custom API, Force Shutdown, and Browser Account Import modals
+  const [quickApiOpen, setQuickApiOpen] = useState(false);
+  const [forceStopOpen, setForceStopOpen] = useState(false);
+  const [forceStopBusy, setForceStopBusy] = useState(false);
+  const [importAccountsOpen, setImportAccountsOpen] = useState(false);
 
   // Per-tab PTY output streaming sinks & pre-mount buffer
   const outputSinksRef = useRef<Map<string, (bytes: Uint8Array) => void>>(
@@ -173,15 +211,45 @@ export const App: React.FC = () => {
         loadedTabs,
         loadedVault,
         loadedVoice,
+        defaultWorkdir,
       ] = await Promise.all([
         tauriApi.getSettings().catch(() => FALLBACK_SETTINGS),
         tauriApi.listProviders().catch(() => FALLBACK_PROVIDERS),
         tauriApi.listTabs().catch(() => [] as TabInfo[]),
         tauriApi.vaultList().catch(() => [] as VaultItemMeta[]),
         tauriApi.voiceStatus().catch(() => FALLBACK_VOICE_STATUS),
+        tauriApi.getDefaultWorkdir().catch(() => DEFAULT_WORKDIR),
       ]);
 
       if (cancelled) return;
+
+      // On POSIX/Linux hosts, replace stale legacy Windows default workdir with the real host path.
+      const isPosixHost = defaultWorkdir.startsWith('/');
+      setWorkspaces((prev) => {
+        const cleaned = isPosixHost
+          ? prev.filter(
+              (w) =>
+                w.toLowerCase() !== LEGACY_WINDOWS_DEFAULT &&
+                w !== DEFAULT_WORKDIR &&
+                !isWindowsDrivePath(w)
+            )
+          : prev;
+        if (cleaned.length === 0) {
+          return [defaultWorkdir];
+        }
+        return cleaned;
+      });
+      setActiveWorkdir((prev) => {
+        if (
+          isPosixHost &&
+          (prev.toLowerCase() === LEGACY_WINDOWS_DEFAULT ||
+            prev === DEFAULT_WORKDIR ||
+            isWindowsDrivePath(prev))
+        ) {
+          return defaultWorkdir;
+        }
+        return prev;
+      });
 
       setSettings(loadedSettings);
 
@@ -218,22 +286,36 @@ export const App: React.FC = () => {
     };
   }, [ensureWorkspacePresent, refreshProfilesForProviders, directTarget]);
 
-  const appendVerbatimTranscript = useCallback((transcript: string) => {
-    if (!transcript) return;
-    setPrompt((prev) => {
-      if (!prev) return transcript;
-      const needsSeparator = !/\s$/.test(prev);
-      return needsSeparator ? `${prev} ${transcript}` : `${prev}${transcript}`;
-    });
-    setVoiceHistory((prev) => [
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        transcript,
-        timestamp: new Date().toLocaleTimeString(),
-      },
-      ...prev,
-    ]);
+  const joinPromptAndSpeech = useCallback((base: string, speech: string) => {
+    if (!speech) return base;
+    if (!base) return speech;
+    const needsSeparator = !/\s$/.test(base);
+    return needsSeparator ? `${base} ${speech}` : `${base}${speech}`;
   }, []);
+
+  const appendVerbatimTranscript = useCallback(
+    (transcript: string, replaceLiveSession = false) => {
+      if (!transcript) return;
+      if (replaceLiveSession && promptBaseBeforeVoiceRef.current !== null) {
+        const base = promptBaseBeforeVoiceRef.current;
+        promptBaseBeforeVoiceRef.current = null;
+        setPrompt(joinPromptAndSpeech(base, transcript));
+      } else {
+        setPrompt((prev) => joinPromptAndSpeech(prev, transcript));
+      }
+      setLiveTranscript('');
+      setVoiceAudioLevel(0);
+      setVoiceHistory((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          transcript,
+          timestamp: new Date().toLocaleTimeString(),
+        },
+        ...prev,
+      ]);
+    },
+    [joinPromptAndSpeech]
+  );
 
   // Subscribe to Tauri v2 backend events
   useEffect(() => {
@@ -303,15 +385,42 @@ export const App: React.FC = () => {
       const u5 = await tauriApi.onVoiceState((evt) => {
         if (!active) return;
         setVoiceStatus((prev) => ({ ...prev, recording: evt.recording }));
+        if (evt.recording && promptBaseBeforeVoiceRef.current === null) {
+          promptBaseBeforeVoiceRef.current = promptRef.current;
+          setLiveTranscript('');
+        }
         if (evt.error) {
           setVoiceError(evt.error);
+          if (!evt.recording) {
+            setLiveTranscript('');
+            setVoiceAudioLevel(0);
+            promptBaseBeforeVoiceRef.current = null;
+          }
         }
         if (evt.transcript && !manualStopInFlightRef.current) {
-          appendVerbatimTranscript(evt.transcript);
+          appendVerbatimTranscript(evt.transcript, true);
+        } else if (!evt.recording && !manualStopInFlightRef.current) {
+          setLiveTranscript('');
+          setVoiceAudioLevel(0);
+          promptBaseBeforeVoiceRef.current = null;
         }
       });
 
-      unlisteners.push(u1, u2, u3, u4, u5);
+      const u6 = await tauriApi.onVoicePartial((evt) => {
+        if (!active) return;
+        setVoiceAudioLevel(evt.recording ? evt.audio_level : 0);
+        if (!evt.recording) return;
+        if (evt.text && evt.text.trim()) {
+          const text = evt.text.trim();
+          setLiveTranscript(text);
+          if (promptBaseBeforeVoiceRef.current === null) {
+            promptBaseBeforeVoiceRef.current = promptRef.current;
+          }
+          setPrompt(joinPromptAndSpeech(promptBaseBeforeVoiceRef.current, text));
+        }
+      });
+
+      unlisteners.push(u1, u2, u3, u4, u5, u6);
     };
 
     void bind();
@@ -325,6 +434,7 @@ export const App: React.FC = () => {
   }, [
     appendVerbatimTranscript,
     ensureWorkspacePresent,
+    joinPromptAndSpeech,
     refreshProviderProfiles,
   ]);
 
@@ -381,18 +491,50 @@ export const App: React.FC = () => {
     setDispatching(true);
     setSpawnNotice(null);
     try {
-      const result = await tauriApi.routeAndSpawn({
-        prompt,
-        workdir: activeWorkdir,
-        useRouter,
-        directTarget: useRouter ? null : directTarget,
-        skills: selectedSkills,
-        sshHostId: activeSshHostId,
-      });
+      if (dispatchMode === 'continue_tab') {
+        const continuable = tabs.filter((t) => t.status !== 'exited');
+        const targetTab =
+          continuable.find((t) => t.tab_id === continueTabId) ??
+          continuable.find((t) => t.tab_id === activeTabId) ??
+          continuable[0];
+        if (!targetTab) {
+          throw new Error(
+            'No running tab selected — switch to Lossless Router or Direct Target to open a new tab.'
+          );
+        }
+        const updated = await tauriApi.sendPromptToTab({
+          tabId: targetTab.tab_id,
+          prompt,
+          skills: selectedSkills,
+        });
+        setTabs((prev) =>
+          prev.map((t) => (t.tab_id === updated.tab_id ? updated : t))
+        );
+        setActiveTabId(updated.tab_id);
+        setActiveView('workspace');
+        setPrompt('');
+        setSpawnNotice({
+          message:
+            updated.kind === 'browser'
+              ? `Staged follow-up in ${updated.display_name} (${updated.profile_label}) — press Enter in the browser window.`
+              : `Sent follow-up into ${updated.display_name} (${updated.profile_label}).`,
+          isFallback: false,
+        });
+      } else {
+        const useRouterMode = dispatchMode === 'router';
+        const result = await tauriApi.routeAndSpawn({
+          prompt,
+          workdir: activeWorkdir,
+          useRouter: useRouterMode,
+          directTarget: useRouterMode ? null : directTarget,
+          skills: selectedSkills,
+          sshHostId: activeSshHostId,
+        });
 
-      applySpawnResult(result.tabs, result.note, result.used_fallback);
-      setPrompt('');
-      await refreshProfilesForProviders(providers);
+        applySpawnResult(result.tabs, result.note, result.used_fallback);
+        setPrompt('');
+        await refreshProfilesForProviders(providers);
+      }
     } catch (err) {
       setSpawnNotice({
         message: formatError(err),
@@ -471,18 +613,31 @@ export const App: React.FC = () => {
           const transcript = await tauriApi.voiceStopAndTranscribe();
           setVoiceStatus((prev) => ({ ...prev, recording: false }));
           if (transcript) {
-            appendVerbatimTranscript(transcript);
+            appendVerbatimTranscript(transcript, true);
+          } else {
+            if (promptBaseBeforeVoiceRef.current !== null && !liveTranscript) {
+              setPrompt(promptBaseBeforeVoiceRef.current);
+            }
+            promptBaseBeforeVoiceRef.current = null;
+            setLiveTranscript('');
+            setVoiceAudioLevel(0);
           }
         } finally {
           manualStopInFlightRef.current = false;
         }
       } else {
+        promptBaseBeforeVoiceRef.current = promptRef.current;
+        setLiveTranscript('');
+        setVoiceAudioLevel(0);
         await tauriApi.voiceStart();
         setVoiceStatus((prev) => ({ ...prev, recording: true }));
       }
     } catch (err) {
       setVoiceError(formatError(err));
       setVoiceStatus((prev) => ({ ...prev, recording: false }));
+      setLiveTranscript('');
+      setVoiceAudioLevel(0);
+      promptBaseBeforeVoiceRef.current = null;
     } finally {
       setVoiceBusy(false);
     }
@@ -493,31 +648,83 @@ export const App: React.FC = () => {
     setVoiceError(null);
     manualStopInFlightRef.current = true;
     try {
-      const res = await tauriApi.voiceStopAndRoute({
-        workdir: activeWorkdir,
-        useRouter,
-        directTarget: useRouter ? null : directTarget,
-        skills: selectedSkills,
-        sshHostId: activeSshHostId,
-      });
-      setVoiceStatus((prev) => ({ ...prev, recording: false }));
-      if (res.transcript) {
-        setVoiceHistory((prev) => [
-          {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            transcript: res.transcript,
-            timestamp: new Date().toLocaleTimeString(),
-          },
-          ...prev,
-        ]);
+      const continuable = tabs.filter((t) => t.status !== 'exited');
+      const continueTarget =
+        dispatchMode === 'continue_tab'
+          ? (continuable.find((t) => t.tab_id === continueTabId) ??
+            continuable.find((t) => t.tab_id === activeTabId) ??
+            continuable[0] ??
+            null)
+          : null;
+
+      if (continueTarget) {
+        const transcript = await tauriApi.voiceStopAndTranscribe();
+        setVoiceStatus((prev) => ({ ...prev, recording: false }));
+        if (promptBaseBeforeVoiceRef.current !== null) {
+          setPrompt(promptBaseBeforeVoiceRef.current);
+          promptBaseBeforeVoiceRef.current = null;
+        }
+        setLiveTranscript('');
+        setVoiceAudioLevel(0);
+        if (transcript && transcript.trim()) {
+          setVoiceHistory((prev) => [
+            {
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              transcript,
+              timestamp: new Date().toLocaleTimeString(),
+            },
+            ...prev,
+          ]);
+          const updated = await tauriApi.sendPromptToTab({
+            tabId: continueTarget.tab_id,
+            prompt: transcript,
+            skills: selectedSkills,
+          });
+          setTabs((prev) =>
+            prev.map((t) => (t.tab_id === updated.tab_id ? updated : t))
+          );
+          setActiveTabId(updated.tab_id);
+          setActiveView('workspace');
+          setSpawnNotice({
+            message: `Voice follow-up sent into ${updated.display_name} (${updated.profile_label}).`,
+            isFallback: false,
+          });
+        }
+        setVoiceOpen(false);
+      } else {
+        const useRouterMode = dispatchMode === 'router';
+        const res = await tauriApi.voiceStopAndRoute({
+          workdir: activeWorkdir,
+          useRouter: useRouterMode,
+          directTarget: useRouterMode ? null : directTarget,
+          skills: selectedSkills,
+          sshHostId: activeSshHostId,
+        });
+        setVoiceStatus((prev) => ({ ...prev, recording: false }));
+        if (promptBaseBeforeVoiceRef.current !== null) {
+          setPrompt(promptBaseBeforeVoiceRef.current);
+          promptBaseBeforeVoiceRef.current = null;
+        }
+        setLiveTranscript('');
+        setVoiceAudioLevel(0);
+        if (res.transcript) {
+          setVoiceHistory((prev) => [
+            {
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              transcript: res.transcript,
+              timestamp: new Date().toLocaleTimeString(),
+            },
+            ...prev,
+          ]);
+        }
+        applySpawnResult(
+          res.routed.tabs,
+          res.routed.note,
+          res.routed.used_fallback
+        );
+        setVoiceOpen(false);
+        await refreshProfilesForProviders(providers);
       }
-      applySpawnResult(
-        res.routed.tabs,
-        res.routed.note,
-        res.routed.used_fallback
-      );
-      setVoiceOpen(false);
-      await refreshProfilesForProviders(providers);
     } catch (err) {
       setVoiceError(formatError(err));
       setVoiceStatus((prev) => ({ ...prev, recording: false }));
@@ -683,6 +890,63 @@ export const App: React.FC = () => {
     setActiveView('settings');
   };
 
+  const handleOpenVoiceSettings = () => {
+    setSettingsTab('voice');
+    setActiveView('settings');
+  };
+
+  const handleQuickAddApi = async (config: ApiProviderConfig) => {
+    await handleRegisterApiProvider(config);
+    setDispatchMode('direct');
+    setDirectTarget(`api:${config.id}`);
+    setActiveView('workspace');
+    requestAnimationFrame(() => promptInputRef.current?.focus());
+  };
+
+  const handleContinueInCommandBar = (tabId: string) => {
+    setActiveTabId(tabId);
+    setContinueTabId(tabId);
+    setDispatchMode('continue_tab');
+    setActiveView('workspace');
+    requestAnimationFrame(() => promptInputRef.current?.focus());
+  };
+
+  const handleStopAllTabs = async () => {
+    setForceStopBusy(true);
+    try {
+      await tauriApi.killAllTabs();
+      pendingOutputRef.current.clear();
+      outputSinksRef.current.clear();
+      setLimitInfoByTab({});
+      setTabs([]);
+      setActiveTabId(null);
+      setForceStopOpen(false);
+    } finally {
+      setForceStopBusy(false);
+    }
+  };
+
+  const handleForceShutdownApp = async () => {
+    setForceStopBusy(true);
+    try {
+      await tauriApi.forceShutdown();
+    } catch {
+      window.close();
+    } finally {
+      setForceStopBusy(false);
+    }
+  };
+
+  const handleImportSharedAccount = async (label: string) => {
+    await tauriApi.importSharedBrowserAccount(label);
+    await refreshProfilesForProviders(providers);
+  };
+
+  const handleOpenSharedGoogleLogin = async (label: string) => {
+    await tauriApi.openSharedGoogleLogin(label);
+    await refreshProfilesForProviders(providers);
+  };
+
   return (
     <div className="h-screen w-screen bg-[#0d0f12] text-[#e5e7eb] flex overflow-hidden">
       {/* Left Sidebar */}
@@ -723,6 +987,7 @@ export const App: React.FC = () => {
         activeTabId={activeTabId}
         onSelectTab={(tabId) => {
           setActiveTabId(tabId);
+          setContinueTabId(tabId);
           setActiveView('workspace');
           const selected = tabs.find((t) => t.tab_id === tabId);
           if (selected?.execution_target?.kind === 'ssh_remote') {
@@ -733,6 +998,9 @@ export const App: React.FC = () => {
           }
         }}
         onNewTab={() => {
+          if (dispatchMode === 'continue_tab') {
+            setDispatchMode('router');
+          }
           setActiveView('workspace');
           requestAnimationFrame(() => promptInputRef.current?.focus());
         }}
@@ -747,6 +1015,8 @@ export const App: React.FC = () => {
         voiceStatus={voiceStatus}
         voiceOpen={voiceOpen}
         onToggleVoice={() => setVoiceOpen((v) => !v)}
+        onRequestForceStop={() => setForceStopOpen(true)}
+        onOpenImportAccounts={() => setImportAccountsOpen(true)}
       />
 
       {/* Right Main Column: Keep Workspace mounted via CSS hidden so xterm scrollback survives Settings switches! */}
@@ -774,10 +1044,21 @@ export const App: React.FC = () => {
           onOpenSshSettings={handleOpenSshSettings}
           routerModel={settings.models.router_model}
           providers={providers}
-          useRouter={useRouter}
-          onUseRouterChange={setUseRouter}
+          dispatchMode={dispatchMode}
+          onDispatchModeChange={(mode) => {
+            setDispatchMode(mode);
+            if (mode === 'continue_tab' && activeTabId) {
+              setContinueTabId(activeTabId);
+            }
+          }}
           directTarget={directTarget}
           onDirectTargetChange={setDirectTarget}
+          openTabs={tabs}
+          continueTabId={continueTabId}
+          onContinueTabIdChange={(tabId) => {
+            setContinueTabId(tabId);
+            setActiveTabId(tabId);
+          }}
           vaultItems={vaultItems}
           selectedSkills={selectedSkills}
           onToggleSkill={handleToggleSkill}
@@ -787,8 +1068,16 @@ export const App: React.FC = () => {
           dispatching={dispatching}
           spawnNotice={spawnNotice}
           onDismissNotice={() => setSpawnNotice(null)}
+          settings={settings}
+          onSaveSettings={handleSaveSettings}
           voiceStatus={voiceStatus}
           voiceBusy={voiceBusy}
+          voiceAudioLevel={voiceAudioLevel}
+          liveTranscript={liveTranscript}
+          voiceError={voiceError}
+          onDismissVoiceError={() => setVoiceError(null)}
+          onOpenVoiceSettings={handleOpenVoiceSettings}
+          onOpenQuickAddApi={() => setQuickApiOpen(true)}
           onVoicePushToTalk={handleVoicePushToTalk}
           tauriAvailable={tauriAvailable}
         />
@@ -814,7 +1103,12 @@ export const App: React.FC = () => {
               return (
                 <div
                   key={tab.tab_id}
-                  onClick={() => setActiveTabId(tab.tab_id)}
+                  onClick={() => {
+                    setActiveTabId(tab.tab_id);
+                    if (tab.status !== 'exited') {
+                      setContinueTabId(tab.tab_id);
+                    }
+                  }}
                   className={`group flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs cursor-pointer shrink-0 transition-colors ${
                     isActive
                       ? 'bg-[#1a1e26] border-[#3b82f6]/55 text-white'
@@ -899,32 +1193,73 @@ export const App: React.FC = () => {
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     {providers
                       .filter((p) => p.kind === 'cli' || p.kind === 'api')
-                      .map((p) => (
-                        <button
-                          key={p.target_id}
-                          type="button"
-                          onClick={() => {
-                            setUseRouter(false);
-                            setDirectTarget(p.target_id);
-                            promptInputRef.current?.focus();
-                          }}
-                          className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#1a1e26] hover:bg-[#222732] border border-[#232730] text-left transition-colors cursor-pointer"
-                        >
-                          {p.kind === 'api' ? (
-                            <Cpu className="w-3.5 h-3.5 text-[#c084fc] shrink-0" />
-                          ) : (
-                            <Terminal className="w-3.5 h-3.5 text-[#3b82f6] shrink-0" />
-                          )}
-                          <div className="min-w-0">
-                            <div className="text-xs font-medium text-white truncate">
-                              {p.display_name}
+                      .map((p) => {
+                        const missingCli = p.kind === 'cli' && p.installed === false;
+                        return (
+                          <button
+                            key={p.target_id}
+                            type="button"
+                            onClick={() => {
+                              setDispatchMode('direct');
+                              setDirectTarget(p.target_id);
+                              promptInputRef.current?.focus();
+                            }}
+                            title={
+                              missingCli
+                                ? `'${p.binary ?? p.id}' was not found on PATH locally (install it or target a Remote Linux SSH worker)`
+                                : `Target ${p.display_name}`
+                            }
+                            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#1a1e26] hover:bg-[#222732] border text-left transition-colors cursor-pointer ${
+                              missingCli
+                                ? 'border-[#f59e0b]/35 opacity-80'
+                                : 'border-[#232730]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {p.kind === 'api' ? (
+                                <Cpu className="w-3.5 h-3.5 text-[#c084fc] shrink-0" />
+                              ) : (
+                                <Terminal className="w-3.5 h-3.5 text-[#3b82f6] shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="text-xs font-medium text-white truncate">
+                                  {p.display_name}
+                                </div>
+                                <div className="text-[10px] font-mono text-[#6b7280] truncate">
+                                  {p.target_id}
+                                </div>
+                              </div>
                             </div>
-                            <div className="text-[10px] font-mono text-[#6b7280] truncate">
-                              {p.target_id}
-                            </div>
-                          </div>
-                        </button>
-                      ))}
+                            {p.kind === 'cli' && (
+                              missingCli ? (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded bg-[#f59e0b]/15 border border-[#f59e0b]/40 text-[9px] font-mono text-[#fbbf24]">
+                                  Not on PATH
+                                </span>
+                              ) : (
+                                <span
+                                  className="shrink-0 w-2 h-2 rounded-full bg-[#10b981]"
+                                  title="Installed on local PATH"
+                                />
+                              )
+                            )}
+                          </button>
+                        );
+                      })}
+                    <button
+                      type="button"
+                      onClick={() => setQuickApiOpen(true)}
+                      className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#c084fc]/10 hover:bg-[#c084fc]/20 border border-dashed border-[#c084fc]/45 text-left transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-[#c084fc] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-[#e9d5ff] truncate">
+                          Add Custom API
+                        </div>
+                        <div className="text-[10px] font-mono text-[#a78bfa] truncate">
+                          Paste API key & run
+                        </div>
+                      </div>
+                    </button>
                   </div>
                 </div>
 
@@ -947,7 +1282,7 @@ export const App: React.FC = () => {
                           key={p.target_id}
                           type="button"
                           onClick={() => {
-                            setUseRouter(false);
+                            setDispatchMode('direct');
                             setDirectTarget(p.target_id);
                             promptInputRef.current?.focus();
                           }}
@@ -984,6 +1319,7 @@ export const App: React.FC = () => {
                 onResize={tauriApi.resizeTab}
                 onOpenBrowserLogin={handleOpenBrowserLogin}
                 onSaveResearchToVault={handleSaveResearch}
+                onContinueInCommandBar={handleContinueInCommandBar}
                 registerOutputSink={registerOutputSink}
                 unregisterOutputSink={unregisterOutputSink}
               />
@@ -1010,7 +1346,13 @@ export const App: React.FC = () => {
           onOpenBrowserLogin={handleOpenBrowserLogin}
           onCreateProfile={handleCreateProfile}
           onMarkProfileReady={handleMarkProfileReady}
-          onBackToWorkspace={() => setActiveView('workspace')}
+          onBackToWorkspace={() => {
+            setActiveView('workspace');
+            void tauriApi
+              .voiceStatus()
+              .then(setVoiceStatus)
+              .catch(() => {});
+          }}
         />
       )}
 
@@ -1031,14 +1373,108 @@ export const App: React.FC = () => {
       <VoicePanel
         isOpen={voiceOpen}
         onClose={() => setVoiceOpen(false)}
+        settings={settings}
+        onSaveSettings={handleSaveSettings}
         voiceStatus={voiceStatus}
         voiceBusy={voiceBusy}
+        voiceAudioLevel={voiceAudioLevel}
+        liveTranscript={liveTranscript}
         voiceError={voiceError}
         history={voiceHistory}
         onPushToTalk={handleVoicePushToTalk}
         onStopAndRoute={handleVoiceStopAndRoute}
         onInsertTranscript={appendVerbatimTranscript}
+        continueTabLabel={
+          dispatchMode === 'continue_tab'
+            ? (tabs.find(
+                (t) =>
+                  t.tab_id === (continueTabId ?? activeTabId) &&
+                  t.status !== 'exited'
+              )?.display_name ?? null)
+            : null
+        }
       />
+
+      {/* Quick Add Custom API Modal */}
+      <QuickApiModal
+        isOpen={quickApiOpen}
+        onClose={() => setQuickApiOpen(false)}
+        onSaveAndSelect={handleQuickAddApi}
+      />
+
+      {/* Import Browser & Shared Google Accounts Modal */}
+      <ImportAccountsModal
+        isOpen={importAccountsOpen}
+        onClose={() => setImportAccountsOpen(false)}
+        onImportSharedAccount={handleImportSharedAccount}
+        onOpenSharedGoogleLogin={handleOpenSharedGoogleLogin}
+      />
+
+      {/* Force Stop / Shutdown Confirmation Modal */}
+      {forceStopOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-xl bg-[#13161b] border border-[#ef4444]/45 shadow-2xl overflow-hidden">
+            <div className="h-12 px-4 border-b border-[#232730] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <OctagonX className="w-4 h-4 text-[#ef4444]" />
+                <h2 className="text-sm font-semibold text-white">
+                  Force Stop / Shutdown
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setForceStopOpen(false)}
+                disabled={forceStopBusy}
+                className="p-1 rounded text-[#9ca3af] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs text-[#d1d5db]">
+              <p>
+                Do you want to forcefully shut down{' '}
+                <strong className="text-white">AI Harness</strong>? Any running
+                CLI sessions, API streams, and research browser windows will be
+                terminated immediately.
+              </p>
+              {tabs.length > 0 && (
+                <p className="text-[11px] text-[#fbbf24]">
+                  {tabs.length} active agent tab{tabs.length === 1 ? '' : 's'}{' '}
+                  currently running.
+                </p>
+              )}
+            </div>
+            <div className="px-4 py-3 bg-[#0d0f12] border-t border-[#232730] flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setForceStopOpen(false)}
+                disabled={forceStopBusy}
+                className="px-3 py-1.5 rounded-md bg-[#1a1e26] hover:bg-[#232730] border border-[#232730] text-xs text-[#d1d5db] hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              {tabs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleStopAllTabs()}
+                  disabled={forceStopBusy}
+                  className="px-3 py-1.5 rounded-md bg-[#f59e0b]/20 hover:bg-[#f59e0b]/30 border border-[#f59e0b]/50 text-xs font-medium text-[#fbbf24] cursor-pointer disabled:opacity-50"
+                >
+                  Stop All Tabs ({tabs.length})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleForceShutdownApp()}
+                disabled={forceStopBusy}
+                className="px-3.5 py-1.5 rounded-md bg-[#ef4444] hover:bg-[#dc2626] text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {forceStopBusy ? 'Shutting down…' : 'Yes, Force Close'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

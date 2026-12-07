@@ -22,6 +22,18 @@ pub enum RunnerKind {
     Browser,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialPromptDelivery {
+    /// Pass initial prompt via an interactive CLI flag (e.g. `agy --prompt-interactive <prompt>`, `qwen -i <prompt>`).
+    FlagInteractive,
+    /// Pass initial prompt as a positional CLI argument (e.g. `claude <prompt>`, `codex <prompt>`).
+    PositionalArg,
+    /// Write initial prompt to PTY stdin (fallback for generic/custom CLIs).
+    #[default]
+    PtyStdin,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
@@ -29,23 +41,112 @@ pub struct ProviderConfig {
     pub binary: String,
     pub default_args: Vec<String>,
     pub env_config_key: String,
+    #[serde(default)]
+    pub prompt_delivery: InitialPromptDelivery,
+    #[serde(default)]
+    pub prompt_flag: Option<String>,
+}
+
+/// Resolves a CLI binary on `PATH` or common user-local directories (`~/.local/bin`, `~/.cargo/bin`, `/usr/local/bin`).
+pub fn resolve_cli_binary(binary: &str) -> Option<PathBuf> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.components().count() > 1 {
+        return as_path.is_file().then(|| as_path.to_path_buf());
+    }
+
+    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for extra in [home.join(".local/bin"), home.join(".cargo/bin")] {
+                if !search_dirs.contains(&extra) {
+                    search_dirs.push(extra);
+                }
+            }
+        }
+        let usr_local = PathBuf::from("/usr/local/bin");
+        if !search_dirs.contains(&usr_local) {
+            search_dirs.push(usr_local);
+        }
+    }
+
+    for dir in search_dirs {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether a CLI binary exists on `PATH` (or common user-local bin dirs).
+pub fn binary_exists_on_path(binary: &str) -> bool {
+    resolve_cli_binary(binary).is_some()
 }
 
 pub fn default_cli_providers() -> Vec<ProviderConfig> {
     [
-        ("antigravity", "Antigravity CLI", "agy", "XDG_CONFIG_HOME"),
-        ("claude", "Claude Code", "claude", "CLAUDE_CONFIG_DIR"),
-        ("codex", "OpenAI Codex", "codex", "CODEX_HOME"),
-        ("qwen", "Qwen Code", "qwen", "QWEN_CONFIG_DIR"),
+        (
+            "antigravity",
+            "Antigravity CLI",
+            "agy",
+            "XDG_CONFIG_HOME",
+            InitialPromptDelivery::FlagInteractive,
+            Some("--prompt-interactive"),
+        ),
+        (
+            "claude",
+            "Claude Code",
+            "claude",
+            "CLAUDE_CONFIG_DIR",
+            InitialPromptDelivery::PositionalArg,
+            None,
+        ),
+        (
+            "codex",
+            "OpenAI Codex",
+            "codex",
+            "CODEX_HOME",
+            InitialPromptDelivery::PositionalArg,
+            None,
+        ),
+        (
+            "qwen",
+            "Qwen Code",
+            "qwen",
+            "QWEN_CONFIG_DIR",
+            InitialPromptDelivery::FlagInteractive,
+            Some("-i"),
+        ),
     ]
     .into_iter()
-    .map(|(id, display_name, binary, env_config_key)| ProviderConfig {
-        id: id.to_string(),
-        display_name: display_name.to_string(),
-        binary: binary.to_string(),
-        default_args: Vec::new(),
-        env_config_key: env_config_key.to_string(),
-    })
+    .map(
+        |(id, display_name, binary, env_config_key, prompt_delivery, prompt_flag)| ProviderConfig {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            binary: binary.to_string(),
+            default_args: Vec::new(),
+            env_config_key: env_config_key.to_string(),
+            prompt_delivery,
+            prompt_flag: prompt_flag.map(ToString::to_string),
+        },
+    )
     .collect()
 }
 
@@ -180,6 +281,9 @@ pub trait AgentRunner: Send + Sync {
     async fn spawn(&self, task: TaskPayload, events: Arc<dyn EventSink>) -> Result<String>;
     async fn write_input(&self, session_id: &str, data: &[u8]) -> Result<()>;
 
+    /// Submits a follow-up prompt directly into an already-running session (preserving context).
+    async fn send_followup(&self, session_id: &str, prompt: &str) -> Result<()>;
+
     async fn resize(&self, _session_id: &str, _cols: u16, _rows: u16) -> Result<()> {
         Ok(())
     }
@@ -218,6 +322,40 @@ impl CliPtyRunner {
             )
         }
     }
+
+    /// Computes `(cli_args, stdin_prompt_opt)` according to `ProviderConfig::prompt_delivery`
+    /// so interactive AI CLIs (`agy`, `claude`, `codex`, `qwen`) receive their initial prompt
+    /// cleanly via CLI args instead of getting swallowed before the TUI boots.
+    pub fn build_launch_args_and_stdin(
+        &self,
+        prompt: &str,
+        injected_skills: &[PathBuf],
+    ) -> (Vec<String>, Option<String>) {
+        let mut args = self.config.default_args.clone();
+        if prompt.trim().is_empty() {
+            return (args, None);
+        }
+        let formatted = Self::format_initial_prompt(prompt, injected_skills);
+        match self.config.prompt_delivery {
+            InitialPromptDelivery::FlagInteractive => {
+                let flag = self
+                    .config
+                    .prompt_flag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-i");
+                args.push(flag.to_string());
+                args.push(formatted);
+                (args, None)
+            }
+            InitialPromptDelivery::PositionalArg => {
+                args.push(formatted);
+                (args, None)
+            }
+            InitialPromptDelivery::PtyStdin => (args, Some(formatted)),
+        }
+    }
 }
 
 #[async_trait]
@@ -245,12 +383,20 @@ impl AgentRunner for CliPtyRunner {
             self.config.env_config_key.as_str()
         };
 
+        let (launch_args, stdin_prompt) =
+            self.build_launch_args_and_stdin(&task.prompt, &task.injected_skills);
+
         let cmd = match &task.target {
             ExecutionTarget::Local { workdir } => {
                 std::fs::create_dir_all(&task.profile.config_dir)?;
-                let mut cmd = CommandBuilder::new(&self.config.binary);
-                cmd.args(&self.config.default_args);
+                let executable = resolve_cli_binary(&self.config.binary)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| self.config.binary.clone());
+                let mut cmd = CommandBuilder::new(executable);
+                cmd.args(&launch_args);
                 cmd.cwd(workdir.as_os_str());
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
                 if !env_key.trim().is_empty() {
                     cmd.env(env_key, task.profile.config_dir.as_os_str());
                 }
@@ -275,7 +421,7 @@ impl AgentRunner for CliPtyRunner {
                     &remote_profile_dir,
                     env_key,
                     &self.config.binary,
-                    &self.config.default_args,
+                    &launch_args,
                 );
                 let ssh_args =
                     build_ssh_args(host, user, *port, key_path.as_deref(), &remote_cmd);
@@ -396,8 +542,7 @@ impl AgentRunner for CliPtyRunner {
             events_reader.emit_tab_status(&session_id_reader, TabStatus::Exited);
         });
 
-        if !task.prompt.trim().is_empty() {
-            let formatted = Self::format_initial_prompt(&task.prompt, &task.injected_skills);
+        if let Some(formatted) = stdin_prompt {
             let mut w = writer
                 .lock()
                 .map_err(|e| anyhow!("PTY writer lock poisoned: {e}"))?;
@@ -443,6 +588,27 @@ impl AgentRunner for CliPtyRunner {
             .map_err(|e| anyhow!("PTY writer lock poisoned: {e}"))?;
         w.write_all(data)?;
         w.flush()?;
+        Ok(())
+    }
+
+    async fn send_followup(&self, session_id: &str, prompt: &str) -> Result<()> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        // Use bracketed paste for multi-line prompts so interactive TUIs (Antigravity, Claude, Codex)
+        // insert the entire block into the composer before we send Enter (`\r`).
+        if trimmed.contains('\n') {
+            let mut payload = Vec::with_capacity(trimmed.len() + 16);
+            payload.extend_from_slice(b"\x1b[200~");
+            payload.extend_from_slice(trimmed.as_bytes());
+            payload.extend_from_slice(b"\x1b[201~");
+            self.write_input(session_id, &payload).await?;
+        } else {
+            self.write_input(session_id, trimmed.as_bytes()).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.write_input(session_id, b"\r").await?;
         Ok(())
     }
 
@@ -515,12 +681,18 @@ impl BrowserHost for NoopBrowserHost {
     }
 }
 
+struct BrowserSessionEntry {
+    window_label: String,
+    data_directory: PathBuf,
+    events: Arc<dyn EventSink>,
+}
+
 pub struct BrowserResearchRunner {
     pub provider_id: String,
     pub display_name: String,
     pub target_url: String,
     pub host: Arc<dyn BrowserHost>,
-    sessions: Arc<Mutex<HashMap<String, String>>>,
+    sessions: Arc<Mutex<HashMap<String, BrowserSessionEntry>>>,
 }
 
 fn sanitize_window_label_segment(raw: &str) -> String {
@@ -573,7 +745,7 @@ impl BrowserResearchRunner {
                 .map_err(|e| anyhow!("browser session map lock poisoned: {e}"))?;
             guard
                 .get(session_id)
-                .cloned()
+                .map(|entry| entry.window_label.clone())
                 .ok_or_else(|| anyhow!("browser session not found: {session_id}"))?
         };
         self.host.extract_markdown(&window_label).await
@@ -619,7 +791,14 @@ impl AgentRunner for BrowserResearchRunner {
                 .sessions
                 .lock()
                 .map_err(|e| anyhow!("browser session map lock poisoned: {e}"))?;
-            guard.insert(task.tab_id.clone(), window_label);
+            guard.insert(
+                task.tab_id.clone(),
+                BrowserSessionEntry {
+                    window_label,
+                    data_directory: task.profile.config_dir.clone(),
+                    events: Arc::clone(&events),
+                },
+            );
         }
 
         events.emit_tab_status(&task.tab_id, TabStatus::ReadyPressEnter);
@@ -630,14 +809,46 @@ impl AgentRunner for BrowserResearchRunner {
         Ok(())
     }
 
+    async fn send_followup(&self, session_id: &str, prompt: &str) -> Result<()> {
+        let (window_label, data_directory, events) = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|e| anyhow!("browser session map lock poisoned: {e}"))?;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| anyhow!("browser session not found: {session_id}"))?;
+            (
+                entry.window_label.clone(),
+                entry.data_directory.clone(),
+                Arc::clone(&entry.events),
+            )
+        };
+
+        // Human-in-the-loop safety: stage verbatim follow-up prompt in the existing browser tab,
+        // mark ReadyPressEnter, and NEVER auto-submit.
+        let req = BrowserLaunchRequest {
+            window_label,
+            target_url: self.target_url.clone(),
+            data_directory,
+            verbatim_prompt: prompt.to_string(),
+        };
+        self.host.open_and_stage_prompt(req).await?;
+        events.emit_tab_status(session_id, TabStatus::ReadyPressEnter);
+        Ok(())
+    }
+
     async fn kill(&self, session_id: &str) -> Result<()> {
         let close_target = {
             let mut guard = self
                 .sessions
                 .lock()
                 .map_err(|e| anyhow!("browser session map lock poisoned: {e}"))?;
-            guard.remove(session_id).map(|label| {
-                let still_in_use = guard.values().any(|existing| existing == &label);
+            guard.remove(session_id).map(|entry| {
+                let label = entry.window_label;
+                let still_in_use = guard
+                    .values()
+                    .any(|existing| existing.window_label == label);
                 (label, !still_in_use)
             })
         };
@@ -665,10 +876,7 @@ pub struct ApiAgentRunner {
 
 impl ApiAgentRunner {
     pub fn new(config: ApiProviderConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = crate::core::build_http_client(Duration::from_secs(300));
         Self {
             config,
             client,
@@ -1198,6 +1406,52 @@ impl AgentRunner for ApiAgentRunner {
         Ok(())
     }
 
+    async fn send_followup(&self, session_id: &str, prompt: &str) -> Result<()> {
+        if prompt.trim().is_empty() {
+            return Ok(());
+        }
+        let session = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|e| anyhow!("API session map lock poisoned: {e}"))?;
+            guard
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("API session not found: {session_id}"))?
+        };
+
+        let (messages, profile_id, events) = {
+            let mut guard = session.lock().await;
+            guard.input_buf.clear();
+            let events = Arc::clone(&guard.events);
+            let mut prev_was_cr = false;
+            let echoed = normalize_crlf(prompt, &mut prev_was_cr);
+            let banner = format!("\r\n\x1b[1;32m> \x1b[0m{echoed}\r\n");
+            events.emit_pty_output(session_id, banner.as_bytes());
+            events.emit_tab_status(session_id, TabStatus::Running);
+            guard.history.push(json!({
+                "role": "user",
+                "content": prompt,
+            }));
+            if let Some(prev) = guard.active_task.take() {
+                prev.abort();
+            }
+            (guard.history.clone(), guard.profile_id.clone(), events)
+        };
+
+        let handle = self.spawn_completion_turn(
+            session_id.to_string(),
+            Arc::clone(&session),
+            messages,
+            profile_id,
+            events,
+        );
+        let mut guard = session.lock().await;
+        guard.active_task = Some(handle);
+        Ok(())
+    }
+
     async fn kill(&self, session_id: &str) -> Result<()> {
         let removed = {
             let mut guard = self
@@ -1352,24 +1606,26 @@ mod tests {
         // Browser tabs ignore write_input (human-in-the-loop safety).
         runner.write_input(&session_id, b"\r\n").await.unwrap();
 
-        let staged = host.staged_requests.lock().unwrap();
-        assert_eq!(staged.len(), 1);
-        assert_eq!(
-            staged[0].window_label,
-            "browser-browser-gemini-browser-gemini-default"
-        );
-        assert_eq!(staged[0].target_url, "https://gemini.google.com/app");
-        assert_eq!(staged[0].data_directory, profile_dir);
-        assert!(profile_dir.exists());
-        assert_eq!(staged[0].verbatim_prompt, verbatim);
-        drop(staged);
+        {
+            let staged = host.staged_requests.lock().unwrap();
+            assert_eq!(staged.len(), 1);
+            assert_eq!(
+                staged[0].window_label,
+                "browser-browser-gemini-browser-gemini-default"
+            );
+            assert_eq!(staged[0].target_url, "https://gemini.google.com/app");
+            assert_eq!(staged[0].data_directory, profile_dir);
+            assert!(profile_dir.exists());
+            assert_eq!(staged[0].verbatim_prompt, verbatim);
+        }
 
-        let statuses = sink.statuses.lock().unwrap();
-        assert_eq!(
-            statuses.as_slice(),
-            &[("tab-browser-1".to_string(), TabStatus::ReadyPressEnter)]
-        );
-        drop(statuses);
+        {
+            let statuses = sink.statuses.lock().unwrap();
+            assert_eq!(
+                statuses.as_slice(),
+                &[("tab-browser-1".to_string(), TabStatus::ReadyPressEnter)]
+            );
+        }
 
         let extracted = runner
             .extract_research_markdown("tab-browser-1")
@@ -1520,12 +1776,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        let limits = sink.limit_events.lock().unwrap();
-        assert_eq!(limits.len(), 1);
-        assert_eq!(limits[0].tab_id, "tab-api-1");
-        assert_eq!(limits[0].provider_id, "mock-api");
-        assert!(limits[0].matched_line.contains("429"));
-        drop(limits);
+        {
+            let limits = sink.limit_events.lock().unwrap();
+            assert_eq!(limits.len(), 1);
+            assert_eq!(limits[0].tab_id, "tab-api-1");
+            assert_eq!(limits[0].provider_id, "mock-api");
+            assert!(limits[0].matched_line.contains("429"));
+        }
 
         let statuses: Vec<TabStatus> = sink
             .statuses
@@ -1583,6 +1840,8 @@ mod tests {
             binary,
             default_args,
             env_config_key: "TEST_CLI_HOME".to_string(),
+            prompt_delivery: InitialPromptDelivery::PtyStdin,
+            prompt_flag: None,
         });
 
         let task = TaskPayload {
@@ -1625,12 +1884,14 @@ mod tests {
             "expected PTY output to contain '429', got: {output_text:?}"
         );
 
-        let limits = sink.limit_events.lock().unwrap();
-        assert_eq!(limits.len(), 1);
-        assert_eq!(limits[0].tab_id, "tab-cli-429");
-        assert_eq!(limits[0].provider_id, "test-cli");
-        assert_eq!(limits[0].profile_id, "test-cli-default");
-        assert!(limits[0].matched_line.contains("429"));
+        {
+            let limits = sink.limit_events.lock().unwrap();
+            assert_eq!(limits.len(), 1);
+            assert_eq!(limits[0].tab_id, "tab-cli-429");
+            assert_eq!(limits[0].provider_id, "test-cli");
+            assert_eq!(limits[0].profile_id, "test-cli-default");
+            assert!(limits[0].matched_line.contains("429"));
+        }
 
         let statuses: Vec<TabStatus> = sink
             .statuses
@@ -1691,5 +1952,188 @@ mod tests {
 
         let no_env_cmd = build_ssh_remote_command("/srv/app", "", "", "claude", &[]);
         assert_eq!(no_env_cmd, "cd '/srv/app' && exec 'claude'");
+    }
+
+    #[test]
+    fn cli_launch_args_deliver_initial_prompt_per_provider_without_stdin_race() {
+        let providers = default_cli_providers();
+        let prompt = "Create a C++ project structure in this folder.";
+
+        // Antigravity (`agy`): uses `--prompt-interactive <prompt>`, nothing written to stdin at t=0.
+        let agy = CliPtyRunner::new(
+            providers
+                .iter()
+                .find(|p| p.id == "antigravity")
+                .unwrap()
+                .clone(),
+        );
+        let (agy_args, agy_stdin) = agy.build_launch_args_and_stdin(prompt, &[]);
+        assert_eq!(agy_args, vec!["--prompt-interactive", prompt]);
+        assert!(agy_stdin.is_none());
+
+        // Claude Code (`claude`): positional prompt argument.
+        let claude = CliPtyRunner::new(
+            providers.iter().find(|p| p.id == "claude").unwrap().clone(),
+        );
+        let (claude_args, claude_stdin) = claude.build_launch_args_and_stdin(prompt, &[]);
+        assert_eq!(claude_args, vec![prompt]);
+        assert!(claude_stdin.is_none());
+
+        // OpenAI Codex (`codex`): positional prompt argument.
+        let codex = CliPtyRunner::new(
+            providers.iter().find(|p| p.id == "codex").unwrap().clone(),
+        );
+        let (codex_args, codex_stdin) = codex.build_launch_args_and_stdin(prompt, &[]);
+        assert_eq!(codex_args, vec![prompt]);
+        assert!(codex_stdin.is_none());
+
+        // Qwen Code (`qwen`): `-i <prompt>`.
+        let qwen = CliPtyRunner::new(providers.iter().find(|p| p.id == "qwen").unwrap().clone());
+        let (qwen_args, qwen_stdin) = qwen.build_launch_args_and_stdin(prompt, &[]);
+        assert_eq!(qwen_args, vec!["-i", prompt]);
+        assert!(qwen_stdin.is_none());
+
+        // Empty prompt launches interactive TUI cleanly with zero prompt args.
+        let (empty_args, empty_stdin) = agy.build_launch_args_and_stdin("   ", &[]);
+        assert!(empty_args.is_empty());
+        assert!(empty_stdin.is_none());
+
+        // Generic custom CLI falls back to PTY stdin delivery.
+        let custom = CliPtyRunner::new(ProviderConfig {
+            id: "custom".to_string(),
+            display_name: "Custom".to_string(),
+            binary: "custom-cli".to_string(),
+            default_args: vec!["--chat".to_string()],
+            env_config_key: String::new(),
+            prompt_delivery: InitialPromptDelivery::PtyStdin,
+            prompt_flag: None,
+        });
+        let (custom_args, custom_stdin) = custom.build_launch_args_and_stdin(prompt, &[]);
+        assert_eq!(custom_args, vec!["--chat"]);
+        assert_eq!(custom_stdin.as_deref(), Some(prompt));
+    }
+
+    #[tokio::test]
+    async fn browser_runner_send_followup_restages_prompt_in_existing_window_without_autosubmit() {
+        let dir = tempdir().unwrap();
+        let profile_dir = dir.path().join("gemini-followup");
+        let host = Arc::new(MockBrowserHost::default());
+        let runner = BrowserResearchRunner::default_gemini(host.clone());
+        let sink = Arc::new(RecordingEventSink::default());
+
+        let task = TaskPayload {
+            tab_id: "tab-browser-followup".to_string(),
+            prompt: "Initial prompt".to_string(),
+            target: ExecutionTarget::local(dir.path()),
+            profile: make_profile("browser:gemini", "", profile_dir.clone()),
+            injected_skills: Vec::new(),
+        };
+        runner.spawn(task, sink.clone()).await.unwrap();
+
+        let followup = "Follow-up question\nWith exact line breaks";
+        runner
+            .send_followup("tab-browser-followup", followup)
+            .await
+            .unwrap();
+
+        let staged = host.staged_requests.lock().unwrap();
+        assert_eq!(staged.len(), 2);
+        assert_eq!(staged[0].window_label, staged[1].window_label);
+        assert_eq!(staged[1].data_directory, profile_dir);
+        assert_eq!(staged[1].verbatim_prompt, followup);
+    }
+
+    #[tokio::test]
+    async fn api_agent_runner_send_followup_preserves_conversation_history() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_second_req = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_second_req);
+
+        let server_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 8192];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                if idx == 1 {
+                    *captured_clone.lock().unwrap() =
+                        String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                }
+                let body = if idx == 0 {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"First reply\"}}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Second reply\"}}]}\n\ndata: [DONE]\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let runner = ApiAgentRunner::new(ApiProviderConfig {
+            id: "mock-api-followup".to_string(),
+            display_name: "Mock API".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            model: "test/model".to_string(),
+            api_key: "sk-test".to_string(),
+            system_prompt: None,
+        });
+        let sink = Arc::new(RecordingEventSink::default());
+        let task = TaskPayload {
+            tab_id: "tab-api-followup".to_string(),
+            prompt: "Turn 1 context".to_string(),
+            target: ExecutionTarget::local(dir.path()),
+            profile: make_profile("mock-api-followup", "", dir.path().join("p")),
+            injected_skills: Vec::new(),
+        };
+        runner.spawn(task, sink.clone()).await.unwrap();
+
+        for _ in 0..200 {
+            let waiting = sink
+                .statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, s)| *s == TabStatus::WaitingInput);
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        runner
+            .send_followup("tab-api-followup", "Turn 2 follow-up\nLine 2")
+            .await
+            .unwrap();
+
+        for _ in 0..200 {
+            let waiting_count = sink
+                .statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| *s == TabStatus::WaitingInput)
+                .count();
+            if waiting_count >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let second_req = captured_second_req.lock().unwrap().clone();
+        assert!(second_req.contains("Turn 1 context"));
+        assert!(second_req.contains("First reply"));
+        assert!(second_req.contains("Turn 2 follow-up"));
+
+        runner.kill("tab-api-followup").await.unwrap();
+        server_task.await.unwrap();
     }
 }

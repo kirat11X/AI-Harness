@@ -27,15 +27,52 @@ Distributed under the **PolyForm Noncommercial License 1.0.0** (see `LICENSE`). 
 
 - `LICENSE` — PolyForm Noncommercial License 1.0.0.
 - `Cargo.toml` — Rust workspace manifest (MSRV `1.92+`).
+- `.github/workflows/ci.yml` — GitHub Actions CI (`rust-check`, `frontend-check`, `secret-scan`).
 - `src-tauri/` — Tauri v2 (`2.13`) native backend.
   - `src/main.rs` — Thin executable entrypoint.
   - `src/lib.rs` — Tauri app builder, plugins, global push-to-talk shortcut, and IPC handlers.
   - `src/config.rs` — Persistent `~/.harness/settings.json` store (Models, Voice, API keys, SSH hosts, custom CLI providers).
   - `src/orchestrator.rs` — Central coordinator owning Settings, Runners, Profiles, Router, Vault, and VoiceService.
-  - `src/core/` — Pure Rust domain modules (`mod.rs`, `runner.rs`, `profile.rs`, `router.rs`, `vault.rs`, `voice.rs`).
+  - `src/core/` — Pure Rust domain modules:
+    - Existing: `mod.rs`, `runner.rs`, `profile.rs`, `router.rs`, `vault.rs`, `voice.rs`.
+    - Planned v1.0 module architecture:
+      - `secrets.rs` — OS keyring / encrypted credential store replacing plaintext secrets in `settings.json`.
+      - `redactor.rs` — Outbound secret/PII redaction before cloud API, telemetry, or browser dispatch.
+      - `github_ingest.rs` — Repository/issue/PR ingestion and context packaging.
+      - `skill_scanner.rs` — Static security & prompt-injection scanner for local/imported `SKILL.md` skills.
+      - `pipeline.rs` — Deterministic multi-step task/agent execution pipelines.
+      - `worktree.rs` — Isolated Git worktree lifecycle manager for parallel agent runs.
 - `src-ui/` — React + TypeScript + Vite + `xterm.js` + Tailwind CSS Workspace & Settings UI.
+  - `isolation-dist/` *(planned v1.0)* — Sandboxed browser/webview isolation assets.
 
 ## Build, Test & Verification Commands
+
+### Linux (Fedora 44 Podman Builder & Frontend)
+
+```bash
+# Rust unit tests & strict clippy inside Fedora 44 builder container
+TOOLCHAIN_DIR=$(rustc --print sysroot)
+podman run --rm --security-opt label=disable --network=host \
+  -v "$PWD:/workspace" \
+  -v "$TOOLCHAIN_DIR:/toolchain:ro" \
+  -v "$HOME/.cargo:/cargo-home" \
+  -v "$HOME/.rustup:/rustup-home:ro" \
+  -e CARGO_HOME=/cargo-home \
+  -e RUSTUP_HOME=/rustup-home \
+  -e CARGO_TARGET_DIR=/workspace/target/podman \
+  -e HTTPS_PROXY="${HTTPS_PROXY:-}" \
+  -e HTTP_PROXY="${HTTP_PROXY:-}" \
+  -e PATH="/toolchain/bin:/usr/local/bin:/usr/bin:/bin" \
+  -e LD_LIBRARY_PATH="/toolchain/lib" \
+  -w /workspace \
+  localhost/ai-harness-fedora44-builder:latest \
+  bash -lc 'cargo test --workspace --no-default-features -- --test-threads=4 && cargo clippy --workspace --no-default-features --all-targets -- -D warnings'
+
+# Frontend build (from ai-harness/src-ui)
+cd src-ui && npm run build
+```
+
+### Windows PowerShell
 
 > **Windows PowerShell note:** Use `npm.cmd` instead of `npm` if PowerShell execution policy blocks `npm.ps1`. Ensure `%USERPROFILE%\.cargo\bin`, `C:\Program Files\CMake\bin`, and `C:\Program Files\LLVM\bin` are on `PATH` and `LIBCLANG_PATH=C:\Program Files\LLVM\bin`.
 

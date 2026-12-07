@@ -18,6 +18,7 @@ import {
   ShieldAlert,
   Terminal,
   Trash2,
+  Upload,
   UserPlus,
   Wifi,
   XCircle,
@@ -29,11 +30,13 @@ import type {
   ApiProviderConfig,
   AppSettings,
   BrowserProviderConfig,
+  CustomVoiceApiConfig,
   MoonshineArchKind,
   ProviderConfig,
   ProviderInfo,
   SshHostConfig,
   SshTestResult,
+  StoredSshKeyInfo,
   VoiceApiProvider,
   VoiceModelCatalogItem,
 } from '../types/harness';
@@ -83,6 +86,11 @@ const API_PRESETS: Record<
     label: 'OpenAI',
     baseUrl: 'https://api.openai.com/v1',
     model: 'whisper-1',
+  },
+  sarvam: {
+    label: 'Sarvam AI (Hindi / Indic)',
+    baseUrl: 'https://api.sarvam.ai/speech-to-text',
+    model: 'saaras:v3',
   },
 };
 
@@ -203,6 +211,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     null
   );
   const [voiceModelError, setVoiceModelError] = useState<string | null>(null);
+  const [addingVoiceApi, setAddingVoiceApi] = useState(false);
+  const [editingVoiceApiId, setEditingVoiceApiId] = useState<string | null>(
+    null
+  );
+  const [voiceApiLabel, setVoiceApiLabel] = useState('Groq Whisper');
+  const [voiceApiProvider, setVoiceApiProvider] =
+    useState<VoiceApiProvider>('groq');
+  const [voiceApiBaseUrl, setVoiceApiBaseUrl] = useState(
+    API_PRESETS.groq.baseUrl
+  );
+  const [voiceApiModel, setVoiceApiModel] = useState(API_PRESETS.groq.model);
+  const [voiceApiKey, setVoiceApiKey] = useState('');
+  const [voiceApiFormError, setVoiceApiFormError] = useState<string | null>(
+    null
+  );
 
   const refreshVoiceModels = async () => {
     try {
@@ -259,6 +282,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [sshTestResults, setSshTestResults] = useState<
     Record<string, SshTestResult>
   >({});
+  const [storedSshKeys, setStoredSshKeys] = useState<StoredSshKeyInfo[]>([]);
+  const [sshKeyBusy, setSshKeyBusy] = useState(false);
+  const [sshKeyError, setSshKeyError] = useState<string | null>(null);
+  const [sshKeyNotice, setSshKeyNotice] = useState<string | null>(null);
+
+  const refreshStoredSshKeys = async () => {
+    try {
+      const list = await tauriApi.listStoredSshKeys();
+      setStoredSshKeys(list);
+    } catch {
+      // Non-fatal in browser preview
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'ssh') {
+      void refreshStoredSshKeys();
+    }
+  }, [activeTab]);
+
+  const handlePickAndImportSshKey = async () => {
+    setSshKeyBusy(true);
+    setSshKeyError(null);
+    setSshKeyNotice(null);
+    try {
+      const stored = await tauriApi.pickAndImportSshKey();
+      if (stored) {
+        setSshForm((prev) => ({ ...prev, key_path: stored.path }));
+        setSshKeyNotice(
+          `Uploaded '${stored.name}' into ~/.harness/ssh_keys/ (chmod 600).`
+        );
+        await refreshStoredSshKeys();
+      }
+    } catch (err) {
+      setSshKeyError(formatError(err));
+    } finally {
+      setSshKeyBusy(false);
+    }
+  };
+
+  const handleUploadSshKeyFileInput = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSshKeyBusy(true);
+    setSshKeyError(null);
+    setSshKeyNotice(null);
+    try {
+      const content = await file.text();
+      const stored = await tauriApi.importSshKeyContent(file.name, content);
+      setSshForm((prev) => ({ ...prev, key_path: stored.path }));
+      setSshKeyNotice(
+        `Uploaded '${stored.name}' into ~/.harness/ssh_keys/ (chmod 600).`
+      );
+      await refreshStoredSshKeys();
+    } catch (err) {
+      setSshKeyError(formatError(err));
+    } finally {
+      setSshKeyBusy(false);
+    }
+  };
+
+  const handleDeleteStoredSshKey = async (name: string) => {
+    setSshKeyError(null);
+    try {
+      const updated = await tauriApi.deleteStoredSshKey(name);
+      setStoredSshKeys(updated);
+    } catch (err) {
+      setSshKeyError(formatError(err));
+    }
+  };
 
   // Providers & Accounts state
   const [addingProvider, setAddingProvider] = useState(false);
@@ -407,28 +503,166 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleVoiceApiProviderChange = (provider: VoiceApiProvider) => {
-    updateDraft((prev) => {
-      if (provider === 'custom') {
-        return {
-          ...prev,
-          voice: { ...prev.voice, api_provider: 'custom' },
-        };
-      }
-      const preset = API_PRESETS[provider];
-      return {
-        ...prev,
-        voice: {
-          ...prev.voice,
-          api_provider: provider,
-          api_base_url: preset.baseUrl,
-          api_model: preset.model,
-        },
-      };
-    });
+  const handleVoiceApiPresetPick = (provider: VoiceApiProvider) => {
+    setVoiceApiProvider(provider);
+    if (provider !== 'custom') {
+      setVoiceApiLabel(API_PRESETS[provider].label);
+      setVoiceApiBaseUrl(API_PRESETS[provider].baseUrl);
+      setVoiceApiModel(API_PRESETS[provider].model);
+    } else if (!editingVoiceApiId) {
+      setVoiceApiLabel('');
+    }
   };
 
-  const handleUpsertSshHost = (e: React.FormEvent) => {
+  const resetVoiceApiForm = () => {
+    setAddingVoiceApi(false);
+    setEditingVoiceApiId(null);
+    setVoiceApiProvider('groq');
+    setVoiceApiLabel(API_PRESETS.groq.label);
+    setVoiceApiBaseUrl(API_PRESETS.groq.baseUrl);
+    setVoiceApiModel(API_PRESETS.groq.model);
+    setVoiceApiKey('');
+    setVoiceApiFormError(null);
+  };
+
+  const handleSelectSavedVoiceApi = async (api: CustomVoiceApiConfig) => {
+    const nextSettings: AppSettings = {
+      ...draft,
+      voice: {
+        ...draft.voice,
+        engine: 'api',
+        active_voice_api_id: api.id,
+        api_provider: api.provider,
+        api_base_url: api.base_url,
+        api_model: api.model,
+        api_key: api.api_key,
+      },
+    };
+    setDraft(nextSettings);
+    try {
+      await onSaveSettings(nextSettings);
+      setDirty(false);
+      setSaveToast(`Switched Voice STT to '${api.label}'.`);
+    } catch (err) {
+      setDirty(true);
+      setSaveError(formatError(err));
+    }
+  };
+
+  const handleSaveCustomVoiceApi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanLabel =
+      voiceApiLabel.trim() || voiceApiModel.trim() || 'Custom Voice API';
+    const cleanUrl = voiceApiBaseUrl.trim();
+    const cleanModel = voiceApiModel.trim();
+    const cleanKey = voiceApiKey.trim();
+
+    if (!cleanUrl || !cleanModel) {
+      setVoiceApiFormError('API Base URL and Model Name are required.');
+      return;
+    }
+    if (!cleanKey) {
+      setVoiceApiFormError('Please paste your API key.');
+      return;
+    }
+
+    const existingList = draft.voice.custom_voice_apis ?? [];
+    let resolvedId = editingVoiceApiId;
+    if (!resolvedId) {
+      const base = slugifyId(cleanLabel) || 'voice-api';
+      let candidate = base;
+      let idx = 2;
+      while (existingList.some((a) => a.id === candidate)) {
+        candidate = `${base}-${idx++}`;
+      }
+      resolvedId = candidate;
+    }
+
+    const entry: CustomVoiceApiConfig = {
+      id: resolvedId,
+      label: cleanLabel,
+      provider: voiceApiProvider,
+      base_url: cleanUrl,
+      model: cleanModel,
+      api_key: cleanKey,
+    };
+
+    const nextList = editingVoiceApiId
+      ? existingList.map((a) => (a.id === editingVoiceApiId ? entry : a))
+      : [...existingList, entry];
+
+    const nextSettings: AppSettings = {
+      ...draft,
+      voice: {
+        ...draft.voice,
+        engine: 'api',
+        custom_voice_apis: nextList,
+        active_voice_api_id: entry.id,
+        api_provider: entry.provider,
+        api_base_url: entry.base_url,
+        api_model: entry.model,
+        api_key: entry.api_key,
+      },
+    };
+
+    setDraft(nextSettings);
+    resetVoiceApiForm();
+    try {
+      await onSaveSettings(nextSettings);
+      setDirty(false);
+      setSaveToast(`Saved Voice API '${entry.label}' persistently.`);
+    } catch (err) {
+      setDirty(true);
+      setSaveError(formatError(err));
+    }
+  };
+
+  const handleDeleteCustomVoiceApi = async (apiId: string) => {
+    const existingList = draft.voice.custom_voice_apis ?? [];
+    const remaining = existingList.filter((a) => a.id !== apiId);
+    const deletingActive =
+      draft.voice.engine === 'api' && draft.voice.active_voice_api_id === apiId;
+    const fallbackApi = remaining[0] ?? null;
+
+    const nextVoice = deletingActive
+      ? fallbackApi
+        ? {
+            ...draft.voice,
+            engine: 'api' as const,
+            custom_voice_apis: remaining,
+            active_voice_api_id: fallbackApi.id,
+            api_provider: fallbackApi.provider,
+            api_base_url: fallbackApi.base_url,
+            api_model: fallbackApi.model,
+            api_key: fallbackApi.api_key,
+          }
+        : {
+            ...draft.voice,
+            engine: 'moonshine' as const,
+            custom_voice_apis: remaining,
+            active_voice_api_id: null,
+          }
+      : {
+          ...draft.voice,
+          custom_voice_apis: remaining,
+        };
+
+    const nextSettings: AppSettings = { ...draft, voice: nextVoice };
+    setDraft(nextSettings);
+    if (editingVoiceApiId === apiId) {
+      resetVoiceApiForm();
+    }
+    try {
+      await onSaveSettings(nextSettings);
+      setDirty(false);
+      setSaveToast('Deleted saved Voice API.');
+    } catch (err) {
+      setDirty(true);
+      setSaveError(formatError(err));
+    }
+  };
+
+  const handleUpsertSshHost = async (e: React.FormEvent) => {
     e.preventDefault();
     const resolvedId = (sshForm.id || slugifyId(sshForm.label)).trim();
     if (!resolvedId || !sshForm.host.trim() || !sshForm.user.trim()) return;
@@ -445,29 +679,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         sshForm.remote_profiles_root.trim() || '~/.harness/profiles',
     };
 
-    updateDraft((prev) => {
-      const targetId = editingSshId ?? normalized.id;
-      const exists = prev.ssh_hosts.some((h) => h.id === targetId);
-      const nextHosts = exists
-        ? prev.ssh_hosts.map((h) => (h.id === targetId ? normalized : h))
-        : [...prev.ssh_hosts, normalized];
-      return { ...prev, ssh_hosts: nextHosts };
-    });
+    const targetId = editingSshId ?? normalized.id;
+    const exists = draft.ssh_hosts.some((h) => h.id === targetId);
+    const nextHosts = exists
+      ? draft.ssh_hosts.map((h) => (h.id === targetId ? normalized : h))
+      : [...draft.ssh_hosts, normalized];
+    const nextSettings: AppSettings = { ...draft, ssh_hosts: nextHosts };
 
+    setDraft(nextSettings);
     setSshForm(EMPTY_SSH_FORM);
     setEditingSshId(null);
     setSshIdTouched(false);
+    setSshKeyNotice(null);
+
+    try {
+      await onSaveSettings(nextSettings);
+      setDirty(false);
+      setSaveToast(`Saved SSH host '${normalized.label}'.`);
+    } catch (err) {
+      setDirty(true);
+      setSaveError(formatError(err));
+    }
   };
 
-  const handleRemoveSshHost = (hostId: string) => {
-    updateDraft((prev) => ({
-      ...prev,
-      ssh_hosts: prev.ssh_hosts.filter((h) => h.id !== hostId),
-    }));
+  const handleRemoveSshHost = async (hostId: string) => {
+    const nextSettings: AppSettings = {
+      ...draft,
+      ssh_hosts: draft.ssh_hosts.filter((h) => h.id !== hostId),
+    };
+    setDraft(nextSettings);
     if (editingSshId === hostId) {
       setSshForm(EMPTY_SSH_FORM);
       setEditingSshId(null);
       setSshIdTouched(false);
+    }
+    try {
+      await onSaveSettings(nextSettings);
+      setDirty(false);
+    } catch (err) {
+      setDirty(true);
+      setSaveError(formatError(err));
     }
   };
 
@@ -987,6 +1238,82 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 )}
 
+                {/* Quick Voice-to-Text Model Selector Dropdown */}
+                <div className="p-3.5 rounded-xl bg-[#13161b] border border-[#232730] flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-white">
+                      Quick Select Voice-to-Text Model
+                    </label>
+                    <p className="text-[11px] text-[#9ca3af]">
+                      Switch between local models or any Cloud Voice APIs you
+                      have added below.
+                    </p>
+                  </div>
+                  <select
+                    value={
+                      draft.voice.engine === 'api' &&
+                      draft.voice.active_voice_api_id &&
+                      (draft.voice.custom_voice_apis ?? []).some(
+                        (a) => a.id === draft.voice.active_voice_api_id
+                      )
+                        ? `saved-api:${draft.voice.active_voice_api_id}`
+                        : draft.voice.engine === 'moonshine'
+                          ? 'moonshine-base-en'
+                          : voiceModels.find(
+                              (m) =>
+                                m.engine === 'whisper_large' &&
+                                draft.voice.whisper_model_path
+                                  .toLowerCase()
+                                  .endsWith(
+                                    m.local_path
+                                      .split(/[\\/]/)
+                                      .pop()
+                                      ?.toLowerCase() ?? '___'
+                                  )
+                            )?.id ?? 'moonshine-base-en'
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val.startsWith('saved-api:')) {
+                        const apiId = val.slice('saved-api:'.length);
+                        const foundApi = (
+                          draft.voice.custom_voice_apis ?? []
+                        ).find((a) => a.id === apiId);
+                        if (foundApi) {
+                          void handleSelectSavedVoiceApi(foundApi);
+                        }
+                        return;
+                      }
+                      const found = voiceModels.find((m) => m.id === val);
+                      if (found) {
+                        handleSelectCatalogModel(found);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs text-white min-w-[240px]"
+                  >
+                    <optgroup label="Local Open-Source Models">
+                      {voiceModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} (
+                          {m.installed
+                            ? 'Downloaded'
+                            : `Not downloaded · ${m.size_label}`}
+                          )
+                        </option>
+                      ))}
+                    </optgroup>
+                    {(draft.voice.custom_voice_apis ?? []).length > 0 && (
+                      <optgroup label="Added Cloud Voice APIs">
+                        {(draft.voice.custom_voice_apis ?? []).map((api) => (
+                          <option key={api.id} value={`saved-api:${api.id}`}>
+                            {api.label} ({api.model})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </div>
+
                 {/* 4 Local Offline Voice Models: 1 Moonshine + 3 Whisper RAM Tiers */}
                 <div className="space-y-2.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-[#9ca3af]">
@@ -1161,170 +1488,294 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   })}
                 </div>
 
-                {/* Below Local Models: Online Cloud API Transcription */}
-                <div className="space-y-2.5">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#9ca3af]">
-                    Online API Transcription
+                {/* Below Local Models: Persistent Multi-API Cloud Voice Transcription */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-[#9ca3af]">
+                        Online API Transcription (Multiple Custom APIs)
+                      </div>
+                      <p className="text-[11px] text-[#6b7280] mt-0.5">
+                        Add multiple Cloud / Custom STT APIs (Groq, OpenAI,
+                        Sarvam Hindi, or custom endpoints). Every added API is
+                        saved persistently, appears in the model dropdown above,
+                        and can be deleted anytime.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (addingVoiceApi) {
+                          resetVoiceApiForm();
+                        } else {
+                          setEditingVoiceApiId(null);
+                          setVoiceApiProvider('groq');
+                          setVoiceApiLabel(API_PRESETS.groq.label);
+                          setVoiceApiBaseUrl(API_PRESETS.groq.baseUrl);
+                          setVoiceApiModel(API_PRESETS.groq.model);
+                          setVoiceApiKey('');
+                          setVoiceApiFormError(null);
+                          setAddingVoiceApi(true);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#a855f7]/18 hover:bg-[#a855f7]/30 border border-[#a855f7]/50 text-xs font-medium text-[#e9d5ff] hover:text-white cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {addingVoiceApi ? 'Cancel' : 'Add Cloud Voice API'}
+                    </button>
                   </div>
 
-                  <div
-                    onClick={() =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        voice: { ...prev.voice, engine: 'api' },
-                      }))
-                    }
-                    className={`p-4 rounded-xl border transition-colors cursor-pointer space-y-3 ${
-                      draft.voice.engine === 'api'
-                        ? 'bg-[#1a1e26] border-[#a855f7]/60'
-                        : 'bg-[#13161b] border-[#232730] hover:border-[#323846]'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-2.5">
-                        <input
-                          type="radio"
-                          name="voice-model-choice"
-                          checked={draft.voice.engine === 'api'}
-                          onChange={() =>
-                            updateDraft((prev) => ({
-                              ...prev,
-                              voice: { ...prev.voice, engine: 'api' },
-                            }))
-                          }
-                          className="mt-1 accent-[#a855f7]"
-                        />
+                  {/* List of Saved Persistent Cloud Voice APIs */}
+                  {(draft.voice.custom_voice_apis ?? []).length === 0 &&
+                  !addingVoiceApi ? (
+                    <button
+                      type="button"
+                      onClick={() => setAddingVoiceApi(true)}
+                      className="w-full p-4 rounded-xl bg-[#13161b] hover:bg-[#1a1e26] border border-dashed border-[#a855f7]/40 text-left flex items-center justify-between gap-3 cursor-pointer transition-colors"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span className="w-7 h-7 rounded-lg bg-[#a855f7]/15 border border-[#a855f7]/40 flex items-center justify-center text-[#c084fc] shrink-0">
+                          <Plus className="w-4 h-4" />
+                        </span>
                         <div>
                           <div className="text-xs font-semibold text-white">
-                            Cloud API (Groq / OpenAI / Any OpenAI-Compatible STT)
+                            Add a Persistent Cloud / Custom Voice API
                           </div>
-                          <div className="text-[11px] text-[#9ca3af] mt-0.5">
-                            Send 16 kHz WAV audio to any online Whisper API
-                            endpoint using your own API key.
+                          <div className="text-[11px] text-[#9ca3af]">
+                            Click + to add Groq, OpenAI, Sarvam AI (Hindi), or
+                            any OpenAI-compatible Whisper API key. Saved
+                            persistently &amp; removable anytime.
                           </div>
                         </div>
                       </div>
-                      <span className="shrink-0 px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-[#a855f7]/15 text-[#c084fc] border-[#a855f7]/35">
-                        Online API
-                      </span>
-                    </div>
+                    </button>
+                  ) : (
+                    <div className="space-y-2">
+                      {(draft.voice.custom_voice_apis ?? []).map((api) => {
+                        const isSelected =
+                          draft.voice.engine === 'api' &&
+                          draft.voice.active_voice_api_id === api.id;
+                        return (
+                          <div
+                            key={api.id}
+                            onClick={() => void handleSelectSavedVoiceApi(api)}
+                            className={`p-3.5 rounded-xl border transition-colors cursor-pointer flex items-start justify-between gap-3 ${
+                              isSelected
+                                ? 'bg-[#1a1e26] border-[#a855f7]/60'
+                                : 'bg-[#13161b] border-[#232730] hover:border-[#323846]'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="radio"
+                                name="voice-model-choice"
+                                checked={isSelected}
+                                onChange={() =>
+                                  void handleSelectSavedVoiceApi(api)
+                                }
+                                className="mt-1 accent-[#a855f7]"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs font-semibold text-white">
+                                    {api.label}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-[#a855f7]/15 text-[#c084fc] border-[#a855f7]/35 uppercase">
+                                    {api.provider}
+                                  </span>
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#10b981]/15 border border-[#10b981]/30 text-[10px] text-[#34d399]">
+                                    <CheckCircle2 className="w-2.5 h-2.5" />
+                                    Saved
+                                  </span>
+                                </div>
+                                <div className="text-[11px] font-mono text-[#d1d5db] mt-1 truncate">
+                                  model: {api.model}
+                                </div>
+                                <div className="text-[10px] font-mono text-[#6b7280] truncate">
+                                  {api.base_url} • key saved
+                                </div>
+                              </div>
+                            </div>
 
-                    {draft.voice.engine === 'api' && (
-                      <div
-                        className="pt-2 border-t border-[#232730] space-y-3"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div>
-                          <label className="block text-[11px] text-[#9ca3af] mb-1.5">
-                            Provider Preset
-                          </label>
-                          <div className="flex flex-wrap gap-1.5">
-                            {(
-                              [
-                                { id: 'groq', label: 'Groq' },
-                                { id: 'openai', label: 'OpenAI' },
-                                { id: 'custom', label: 'Custom' },
-                              ] as const
-                            ).map((p) => (
+                            <div
+                              className="flex items-center gap-1.5 shrink-0"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <button
-                                key={p.id}
+                                type="button"
+                                onClick={() => {
+                                  setEditingVoiceApiId(api.id);
+                                  setVoiceApiLabel(api.label);
+                                  setVoiceApiProvider(api.provider);
+                                  setVoiceApiBaseUrl(api.base_url);
+                                  setVoiceApiModel(api.model);
+                                  setVoiceApiKey(api.api_key);
+                                  setVoiceApiFormError(null);
+                                  setAddingVoiceApi(true);
+                                }}
+                                title={`Edit ${api.label}`}
+                                className="p-1.5 rounded-md bg-[#0d0f12] hover:bg-[#232730] border border-[#232730] text-[#9ca3af] hover:text-white cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
                                 type="button"
                                 onClick={() =>
-                                  handleVoiceApiProviderChange(p.id)
+                                  void handleDeleteCustomVoiceApi(api.id)
                                 }
-                                className={`px-3 py-1 rounded-md text-xs font-medium border cursor-pointer ${
-                                  draft.voice.api_provider === p.id
-                                    ? 'bg-[#3b82f6]/20 border-[#3b82f6]/50 text-[#60a5fa]'
-                                    : 'bg-[#0d0f12] border-[#232730] text-[#9ca3af] hover:text-white'
-                                }`}
+                                title={`Delete ${api.label}`}
+                                className="p-1.5 rounded-md bg-[#0d0f12] hover:bg-[#ef4444]/15 border border-[#232730] hover:border-[#ef4444]/40 text-[#9ca3af] hover:text-[#f87171] cursor-pointer"
                               >
-                                {p.label}
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                            ))}
+                            </div>
                           </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Inline Add / Edit Persistent Cloud Voice API Form */}
+                  {addingVoiceApi && (
+                    <form
+                      onSubmit={(e) => void handleSaveCustomVoiceApi(e)}
+                      className="p-4 rounded-xl bg-[#1a1e26] border border-[#a855f7]/50 space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">
+                          {editingVoiceApiId
+                            ? 'Edit Saved Cloud Voice API'
+                            : 'Add New Persistent Cloud Voice API'}
+                        </span>
+                        <span className="text-[10px] text-[#c084fc]">
+                          Persisted in ~/.harness/settings.json · Deletable
+                          anytime
+                        </span>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-[#9ca3af] mb-1.5">
+                          Provider Preset
+                        </label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(
+                            [
+                              { id: 'groq', label: 'Groq' },
+                              { id: 'openai', label: 'OpenAI' },
+                              { id: 'sarvam', label: 'Sarvam AI (Hindi)' },
+                              { id: 'custom', label: 'Custom' },
+                            ] as const
+                          ).map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => handleVoiceApiPresetPick(p.id)}
+                              className={`px-3 py-1 rounded-md text-xs font-medium border cursor-pointer ${
+                                voiceApiProvider === p.id
+                                  ? 'bg-[#a855f7]/20 border-[#a855f7]/55 text-white'
+                                  : 'bg-[#0d0f12] border-[#232730] text-[#9ca3af] hover:text-white'
+                              }`}
+                            >
+                              {p.label}
+                            </button>
+                          ))}
                         </div>
+                      </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label className="block text-[11px] text-[#9ca3af] mb-1">
-                              API Base URL
-                            </label>
-                            <input
-                              type="text"
-                              value={draft.voice.api_base_url}
-                              onChange={(e) =>
-                                updateDraft((prev) => ({
-                                  ...prev,
-                                  voice: {
-                                    ...prev.voice,
-                                    api_base_url: e.target.value,
-                                  },
-                                }))
-                              }
-                              placeholder="https://api.groq.com/openai/v1"
-                              className="w-full px-2.5 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] text-[#9ca3af] mb-1">
-                              Model Name
-                            </label>
-                            <input
-                              type="text"
-                              value={draft.voice.api_model}
-                              onChange={(e) =>
-                                updateDraft((prev) => ({
-                                  ...prev,
-                                  voice: {
-                                    ...prev.voice,
-                                    api_model: e.target.value,
-                                  },
-                                }))
-                              }
-                              placeholder="whisper-large-v3-turbo"
-                              className="w-full px-2.5 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
-                            />
-                          </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-[#9ca3af] mb-1">
+                            Display Name
+                          </label>
+                          <input
+                            type="text"
+                            value={voiceApiLabel}
+                            onChange={(e) => setVoiceApiLabel(e.target.value)}
+                            placeholder="e.g. My Groq Whisper / Sarvam Hindi"
+                            className="w-full px-2.5 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#a855f7] outline-none text-xs text-white"
+                          />
                         </div>
 
                         <div>
                           <label className="block text-[11px] text-[#9ca3af] mb-1">
-                            API Key
+                            Model Name
                           </label>
-                          <div className="relative">
-                            <input
-                              type={showApiKey ? 'text' : 'password'}
-                              value={draft.voice.api_key}
-                              onChange={(e) =>
-                                updateDraft((prev) => ({
-                                  ...prev,
-                                  voice: {
-                                    ...prev.voice,
-                                    api_key: e.target.value,
-                                  },
-                                }))
-                              }
-                              placeholder="gsk_... or sk-..."
-                              className="w-full pl-2.5 pr-9 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowApiKey((v) => !v)}
-                              className="absolute right-2 top-1/2 -translate-y-1/2 text-[#9ca3af] hover:text-white cursor-pointer"
-                              title={showApiKey ? 'Hide API Key' : 'Show API Key'}
-                            >
-                              {showApiKey ? (
-                                <EyeOff className="w-3.5 h-3.5" />
-                              ) : (
-                                <Eye className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          </div>
+                          <input
+                            type="text"
+                            value={voiceApiModel}
+                            onChange={(e) => setVoiceApiModel(e.target.value)}
+                            placeholder="whisper-large-v3-turbo / saaras:v3"
+                            className="w-full px-2.5 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
+                          />
                         </div>
                       </div>
-                    )}
-                  </div>
+
+                      <div>
+                        <label className="block text-[11px] text-[#9ca3af] mb-1">
+                          API Base URL
+                        </label>
+                        <input
+                          type="text"
+                          value={voiceApiBaseUrl}
+                          onChange={(e) => setVoiceApiBaseUrl(e.target.value)}
+                          placeholder="https://api.groq.com/openai/v1 or https://api.sarvam.ai/speech-to-text"
+                          className="w-full px-2.5 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-[#9ca3af] mb-1">
+                          API Key
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showApiKey ? 'text' : 'password'}
+                            value={voiceApiKey}
+                            onChange={(e) => setVoiceApiKey(e.target.value)}
+                            placeholder="gsk_... or sk-... or Sarvam subscription key"
+                            className="w-full pl-2.5 pr-9 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#a855f7] outline-none text-xs font-mono text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowApiKey((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[#9ca3af] hover:text-white cursor-pointer"
+                            title={showApiKey ? 'Hide API Key' : 'Show API Key'}
+                          >
+                            {showApiKey ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {voiceApiFormError && (
+                        <div className="text-xs text-[#fca5a5]">
+                          {voiceApiFormError}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={resetVoiceApiForm}
+                          className="px-3 py-1.5 rounded-md text-xs text-[#9ca3af] hover:text-white cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#a855f7] hover:bg-[#9333ea] text-xs font-semibold text-white cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          {editingVoiceApiId
+                            ? 'Update & Save API'
+                            : 'Add & Save Persistently'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
 
                 {/* Shared Hotkey & Language */}
@@ -1349,7 +1800,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                   <div>
                     <label className="block text-xs font-medium text-[#d1d5db] mb-1">
-                      Language Code
+                      Language Code (blank/auto = auto-detect, hi = Hindi, en = English)
                     </label>
                     <input
                       type="text"
@@ -1365,9 +1816,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           },
                         }))
                       }
-                      placeholder="en"
+                      placeholder="auto / en / hi"
                       className="w-full px-3 py-1.5 rounded-lg bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
                     />
+                    <div className="flex flex-wrap gap-1.5 mt-1.5">
+                      {(
+                        [
+                          { code: null, label: 'Auto-Detect' },
+                          { code: 'en', label: 'English (en)' },
+                          { code: 'hi', label: 'Hindi (hi)' },
+                        ] as const
+                      ).map((lang) => (
+                        <button
+                          key={lang.label}
+                          type="button"
+                          onClick={() =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              voice: { ...prev.voice, language: lang.code },
+                            }))
+                          }
+                          className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer ${
+                            (lang.code === null && !draft.voice.language) ||
+                            draft.voice.language === lang.code
+                              ? 'bg-[#10b981]/20 border-[#10b981]/45 text-[#34d399]'
+                              : 'bg-[#0d0f12] border-[#232730] text-[#9ca3af] hover:text-white'
+                          }`}
+                        >
+                          {lang.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
               </section>
@@ -1622,11 +2101,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-[11px] text-[#9ca3af] mb-1">
-                        Private Key Path (optional)
-                      </label>
+                  <div className="space-y-3">
+                    <div className="p-3 rounded-lg bg-[#0d0f12] border border-[#232730] space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <label className="block text-[11px] font-medium text-[#d1d5db]">
+                            Private Key / AWS <code className="font-mono text-[#38bdf8]">.pem</code> Permission File
+                          </label>
+                          <p className="text-[10px] text-[#6b7280]">
+                            Uploaded keys are saved permanently in{' '}
+                            <code className="font-mono">~/.harness/ssh_keys/</code>{' '}
+                            with strict <code className="font-mono">chmod 600</code> permissions.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={sshKeyBusy}
+                            onClick={() => void handlePickAndImportSshKey()}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#3b82f6]/15 hover:bg-[#3b82f6]/25 border border-[#3b82f6]/45 text-[11px] font-medium text-[#93c5fd] hover:text-white cursor-pointer disabled:opacity-50"
+                          >
+                            <Upload className="w-3 h-3" />
+                            {sshKeyBusy ? 'Uploading…' : 'Upload .pem File'}
+                          </button>
+                          <label className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1a1e26] hover:bg-[#232730] border border-[#232730] text-[11px] text-[#d1d5db] hover:text-white cursor-pointer">
+                            <span>Browse</span>
+                            <input
+                              type="file"
+                              accept=".pem,.key,.ppk,*"
+                              onChange={(e) => void handleUploadSshKeyFileInput(e)}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
+                      </div>
+
                       <input
                         type="text"
                         value={sshForm.key_path ?? ''}
@@ -1636,47 +2145,108 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             key_path: e.target.value || null,
                           }))
                         }
-                        placeholder="~/.ssh/id_ed25519"
+                        placeholder="~/.harness/ssh_keys/aws-key.pem or ~/.ssh/id_ed25519"
                         className="w-full px-2.5 py-1.5 rounded-md bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
                       />
+
+                      {sshKeyNotice && (
+                        <div className="text-[11px] text-[#34d399]">
+                          {sshKeyNotice}
+                        </div>
+                      )}
+                      {sshKeyError && (
+                        <div className="text-[11px] text-[#fca5a5]">
+                          {sshKeyError}
+                        </div>
+                      )}
+
+                      {storedSshKeys.length > 0 && (
+                        <div className="pt-1 space-y-1">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#9ca3af]">
+                            Stored Keys ({storedSshKeys.length}) — click to select
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {storedSshKeys.map((k) => {
+                              const selected = sshForm.key_path === k.path;
+                              return (
+                                <div
+                                  key={k.name}
+                                  className={`inline-flex items-center gap-1 rounded-md border text-[11px] font-mono ${
+                                    selected
+                                      ? 'bg-[#10b981]/15 border-[#10b981]/50 text-[#34d399]'
+                                      : 'bg-[#1a1e26] border-[#232730] text-[#d1d5db]'
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSshForm((prev) => ({
+                                        ...prev,
+                                        key_path: k.path,
+                                      }))
+                                    }
+                                    title={k.path}
+                                    className="inline-flex items-center gap-1 px-2 py-1 hover:text-white cursor-pointer"
+                                  >
+                                    <KeyRound className="w-3 h-3 shrink-0" />
+                                    <span>{k.name}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleDeleteStoredSshKey(k.name)
+                                    }
+                                    title={`Delete stored key ${k.name}`}
+                                    className="pr-1.5 text-[#6b7280] hover:text-[#f87171] cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
-                    <div>
-                      <label className="block text-[11px] text-[#9ca3af] mb-1">
-                        Remote Workdir
-                      </label>
-                      <input
-                        type="text"
-                        value={sshForm.remote_workdir}
-                        onChange={(e) =>
-                          setSshForm((prev) => ({
-                            ...prev,
-                            remote_workdir: e.target.value,
-                          }))
-                        }
-                        placeholder="~/projects/app"
-                        required
-                        className="w-full px-2.5 py-1.5 rounded-md bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
-                      />
-                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-[#9ca3af] mb-1">
+                          Remote Workdir
+                        </label>
+                        <input
+                          type="text"
+                          value={sshForm.remote_workdir}
+                          onChange={(e) =>
+                            setSshForm((prev) => ({
+                              ...prev,
+                              remote_workdir: e.target.value,
+                            }))
+                          }
+                          placeholder="~/projects/app"
+                          required
+                          className="w-full px-2.5 py-1.5 rounded-md bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
+                        />
+                      </div>
 
-                    <div>
-                      <label className="block text-[11px] text-[#9ca3af] mb-1">
-                        Remote Profiles Root
-                      </label>
-                      <input
-                        type="text"
-                        value={sshForm.remote_profiles_root}
-                        onChange={(e) =>
-                          setSshForm((prev) => ({
-                            ...prev,
-                            remote_profiles_root: e.target.value,
-                          }))
-                        }
-                        placeholder="~/.harness/profiles"
-                        required
-                        className="w-full px-2.5 py-1.5 rounded-md bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
-                      />
+                      <div>
+                        <label className="block text-[11px] text-[#9ca3af] mb-1">
+                          Remote Profiles Root
+                        </label>
+                        <input
+                          type="text"
+                          value={sshForm.remote_profiles_root}
+                          onChange={(e) =>
+                            setSshForm((prev) => ({
+                              ...prev,
+                              remote_profiles_root: e.target.value,
+                            }))
+                          }
+                          placeholder="~/.harness/profiles"
+                          required
+                          className="w-full px-2.5 py-1.5 rounded-md bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white"
+                        />
+                      </div>
                     </div>
                   </div>
 

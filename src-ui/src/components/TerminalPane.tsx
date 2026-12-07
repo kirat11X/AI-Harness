@@ -2,7 +2,14 @@ import React, { useEffect, useRef } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { Cpu, Globe, Laptop, Server, Terminal as TerminalIcon } from 'lucide-react';
+import {
+  CornerDownRight,
+  Cpu,
+  Globe,
+  Laptop,
+  Server,
+  Terminal as TerminalIcon,
+} from 'lucide-react';
 import { AccountSwitchBanner } from './AccountSwitchBanner';
 import { BrowserToolbar } from './BrowserToolbar';
 import {
@@ -36,6 +43,7 @@ interface TerminalPaneProps {
     markdownOverride: string | null;
     sshHostId: string | null;
   }) => Promise<string>;
+  onContinueInCommandBar?: (tabId: string) => void;
   registerOutputSink: (
     tabId: string,
     writer: (bytes: Uint8Array) => void
@@ -56,6 +64,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onResize,
   onOpenBrowserLogin,
   onSaveResearchToVault,
+  onContinueInCommandBar,
   registerOutputSink,
   unregisterOutputSink,
 }) => {
@@ -158,6 +167,36 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     const dataDisposable = terminal.onData((data) => {
       void writeInputRef.current(tab.tab_id, data).catch(() => {});
+    });
+
+    // Linux/cross-platform clipboard shortcuts inside xterm.js:
+    // Ctrl+Shift+C copies selection without sending SIGINT (^C), Ctrl+Shift+V pastes cleanly.
+    terminal.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== 'keydown') return true;
+      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey) {
+        const key = ev.key.toLowerCase();
+        if (key === 'c') {
+          const sel = terminal.getSelection();
+          if (sel) {
+            void navigator.clipboard?.writeText(sel).catch(() => {});
+          }
+          ev.preventDefault();
+          return false;
+        }
+        if (key === 'v') {
+          ev.preventDefault();
+          void navigator.clipboard
+            ?.readText()
+            .then((text) => {
+              if (text) {
+                return writeInputRef.current(tab.tab_id, text);
+              }
+            })
+            .catch(() => {});
+          return false;
+        }
+      }
+      return true;
     });
 
     const observer = new ResizeObserver(() => {
@@ -271,12 +310,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </span>
         </div>
 
-        <span
-          className={`inline-flex items-center gap-1 px-2 py-0.2 rounded-full border text-[10px] font-medium shrink-0 ${statusStyle.badgeClass}`}
-        >
-          <span className={`w-1.5 h-1.5 rounded-full ${statusStyle.dotClass}`} />
-          {statusStyle.label}
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {tab.status !== 'exited' && onContinueInCommandBar && (
+            <button
+              type="button"
+              onClick={() => onContinueInCommandBar(tab.tab_id)}
+              title="Type or voice-dictate a follow-up prompt in the Command Bar and send it directly into this tab"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#10b981]/12 hover:bg-[#10b981]/22 border border-[#10b981]/40 text-[10px] font-medium text-[#34d399] hover:text-white transition-colors cursor-pointer"
+            >
+              <CornerDownRight className="w-3 h-3" />
+              <span>Continue Here</span>
+            </button>
+          )}
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.2 rounded-full border text-[10px] font-medium shrink-0 ${statusStyle.badgeClass}`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${statusStyle.dotClass}`} />
+            {statusStyle.label}
+          </span>
+        </div>
       </div>
 
       {tab.status === 'limit_reached' && (

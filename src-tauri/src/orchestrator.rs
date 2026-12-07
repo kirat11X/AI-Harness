@@ -12,9 +12,10 @@ use crate::config::{AppSettings, SettingsStore, SshHostConfig, VoiceEngineKind};
 use crate::core::profile::{AccountProfile, ProfileManager, ProfileStatus};
 use crate::core::router::{LocalRouter, OllamaSpanClassifier, RoutedTask, TranscriptRouter};
 use crate::core::runner::{
-    default_browser_providers, default_cli_providers, normalize_browser_id, posix_shell_quote,
-    AgentRunner, ApiAgentRunner, ApiProviderConfig, BrowserHost, BrowserProviderConfig,
-    BrowserResearchRunner, CliPtyRunner, ProviderConfig, RunnerKind, TaskPayload,
+    binary_exists_on_path, default_browser_providers, default_cli_providers, normalize_browser_id,
+    posix_shell_quote, AgentRunner, ApiAgentRunner, ApiProviderConfig, BrowserHost,
+    BrowserProviderConfig, BrowserResearchRunner, CliPtyRunner, ProviderConfig, RunnerKind,
+    TaskPayload,
 };
 use crate::core::vault::{
     GitHubBulkImportResponse, GitHubVaultSource, SkillVault, VaultItem, VaultItemMeta, VaultKind,
@@ -35,6 +36,7 @@ pub struct ProviderInfo {
     pub env_config_key: String,
     pub target_url: Option<String>,
     pub model: Option<String>,
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -648,6 +650,14 @@ impl Orchestrator {
             .iter()
             .map(|(target_id, runner)| {
                 let meta = meta_map.as_ref().and_then(|m| m.get(target_id)).cloned().unwrap_or_default();
+                let installed = match runner.kind() {
+                    RunnerKind::Cli => meta
+                        .binary
+                        .as_deref()
+                        .map(binary_exists_on_path)
+                        .unwrap_or(true),
+                    RunnerKind::Api | RunnerKind::Browser => true,
+                };
                 ProviderInfo {
                     id: runner.id().to_string(),
                     target_id: target_id.clone(),
@@ -657,6 +667,7 @@ impl Orchestrator {
                     env_config_key: runner.default_env_key().to_string(),
                     target_url: meta.target_url,
                     model: meta.model,
+                    installed,
                 }
             })
             .collect();
@@ -832,6 +843,88 @@ impl Orchestrator {
         runner.write_input(tab_id, data).await
     }
 
+    /// Sends a follow-up prompt into an already open tab (preserving conversation context)
+    /// across CLI PTY, Custom API, or Browser Research runners.
+    pub async fn send_prompt_to_tab(
+        &self,
+        tab_id: &str,
+        prompt: &str,
+        explicit_skills: Vec<String>,
+    ) -> Result<TabInfo> {
+        if prompt.trim().is_empty() {
+            return Err(anyhow!("Prompt cannot be empty"));
+        }
+
+        let tab_snapshot = {
+            let guard = self
+                .tabs
+                .read()
+                .map_err(|e| anyhow!("tabs lock poisoned: {e}"))?;
+            guard
+                .get(tab_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("Tab not found: {tab_id}"))?
+        };
+
+        if tab_snapshot.info.status == TabStatus::Exited {
+            return Err(anyhow!(
+                "Tab '{}' has already exited — spawn a new tab or switch to a running tab.",
+                tab_snapshot.info.display_name
+            ));
+        }
+
+        let runner = self.get_runner(&tab_snapshot.info.target_id)?;
+
+        let formatted_prompt = if !explicit_skills.is_empty() && runner.kind() == RunnerKind::Cli {
+            let injected_paths: Vec<PathBuf> = self
+                .vault
+                .inject_into_target(&explicit_skills, &tab_snapshot.execution_target)
+                .with_context(|| {
+                    format!(
+                        "Failed to inject vault skills into '{}'",
+                        tab_snapshot.execution_target.display_location()
+                    )
+                })?
+                .into_iter()
+                .map(|f| f.destination)
+                .collect();
+            CliPtyRunner::format_initial_prompt(prompt, &injected_paths)
+        } else {
+            prompt.to_string()
+        };
+
+        runner.send_followup(tab_id, &formatted_prompt).await?;
+
+        let next_status = match runner.kind() {
+            RunnerKind::Browser => TabStatus::ReadyPressEnter,
+            RunnerKind::Cli | RunnerKind::Api => TabStatus::Running,
+        };
+
+        let updated_info = {
+            let mut guard = self
+                .tabs
+                .write()
+                .map_err(|e| anyhow!("tabs lock poisoned: {e}"))?;
+            let entry = guard
+                .get_mut(tab_id)
+                .ok_or_else(|| anyhow!("Tab not found: {tab_id}"))?;
+            if !explicit_skills.is_empty() {
+                entry.info.skills = merge_skills(&entry.info.skills, &explicit_skills);
+            }
+            if entry.prompt.is_empty() {
+                entry.prompt = prompt.to_string();
+            } else {
+                entry.prompt.push_str("\n\n");
+                entry.prompt.push_str(prompt);
+            }
+            entry.info.status = next_status;
+            entry.info.clone()
+        };
+
+        self.event_sink.emit_tab_status(tab_id, next_status);
+        Ok(updated_info)
+    }
+
     pub async fn resize_tab(&self, tab_id: &str, cols: u16, rows: u16) -> Result<()> {
         let runner = self.runner_for_tab(tab_id)?;
         runner.resize(tab_id, cols, rows).await
@@ -882,6 +975,56 @@ impl Orchestrator {
             .lock()
             .map_err(|e| anyhow!("profiles lock poisoned: {e}"))?;
         guard.mark_ready(profile_id)
+    }
+
+    /// Creates or links a shared WebKit/WebView session directory across ALL registered
+    /// web research browser providers so signing into Google once works across all of them.
+    pub fn import_shared_browser_account(&self, account_label: &str) -> Result<Vec<AccountProfile>> {
+        let label = account_label.trim();
+        if label.is_empty() {
+            return Err(anyhow!("Account label cannot be empty"));
+        }
+
+        let browser_providers: Vec<(String, String)> = {
+            let runners = self
+                .runners
+                .read()
+                .map_err(|e| anyhow!("runners lock poisoned: {e}"))?;
+            runners
+                .values()
+                .filter(|r| r.kind() == RunnerKind::Browser)
+                .map(|r| (r.id().to_string(), r.default_env_key().to_string()))
+                .collect()
+        };
+
+        let mut guard = self
+            .profiles
+            .lock()
+            .map_err(|e| anyhow!("profiles lock poisoned: {e}"))?;
+        let shared_dir = guard.shared_browser_dir(label)?;
+        let mut created = Vec::with_capacity(browser_providers.len());
+        for (provider_id, env_key) in browser_providers {
+            let profile = guard.upsert_shared_profile(&provider_id, label, &env_key, &shared_dir)?;
+            created.push(profile);
+        }
+        Ok(created)
+    }
+
+    /// Returns (creating if needed) the shared WebKit/WebView data directory for `account_label`.
+    pub fn shared_browser_session_dir(&self, account_label: &str) -> Result<PathBuf> {
+        let guard = self
+            .profiles
+            .lock()
+            .map_err(|e| anyhow!("profiles lock poisoned: {e}"))?;
+        guard.shared_browser_dir(account_label)
+    }
+
+    /// Force-kills every active agent tab (CLI PTY, API stream, or Browser window).
+    pub async fn kill_all_tabs(&self) {
+        let tabs = self.list_tabs();
+        for tab in tabs {
+            let _ = self.kill_tab(&tab.tab_id).await;
+        }
     }
 
     pub async fn switch_tab_account(
@@ -1056,7 +1199,7 @@ impl Orchestrator {
             VoiceEngineKind::WhisperLarge => {
                 voice_settings.whisper_model_path.to_string_lossy().into_owned()
             }
-            VoiceEngineKind::Api => voice_settings.api_base_url.clone(),
+            VoiceEngineKind::Api => voice_settings.resolved_api_credentials().0.to_string(),
         };
         let enabled = match engine {
             VoiceEngineKind::Moonshine => cfg!(feature = "moonshine-voice"),
@@ -1087,6 +1230,18 @@ impl Orchestrator {
 
     pub fn voice_start(&self) -> Result<()> {
         self.voice.start_recording()
+    }
+
+    pub fn voice_snapshot_recording(&self) -> Result<(Vec<f32>, f32)> {
+        self.voice.snapshot_recording()
+    }
+
+    pub fn voice_recent_audio_level(&self) -> f32 {
+        self.voice.recent_audio_level()
+    }
+
+    pub async fn voice_transcribe_live_snapshot(&self, pcm_16khz: &[f32]) -> Result<String> {
+        self.voice.transcribe_live_snapshot(pcm_16khz).await
     }
 
     pub async fn voice_stop_and_transcribe(&self) -> Result<String> {
@@ -1493,6 +1648,7 @@ mod tests {
         display_name: String,
         env_key: String,
         spawned: Mutex<Vec<TaskPayload>>,
+        followups: Mutex<Vec<(String, String)>>,
     }
 
     impl RecordingRunner {
@@ -1502,6 +1658,7 @@ mod tests {
                 display_name: format!("Mock {id}"),
                 env_key: "MOCK_HOME".to_string(),
                 spawned: Mutex::new(Vec::new()),
+                followups: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1535,6 +1692,14 @@ mod tests {
             Ok(())
         }
 
+        async fn send_followup(&self, session_id: &str, prompt: &str) -> Result<()> {
+            self.followups
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), prompt.to_string()));
+            Ok(())
+        }
+
         async fn kill(&self, _session_id: &str) -> Result<()> {
             Ok(())
         }
@@ -1558,6 +1723,8 @@ mod tests {
             binary,
             default_args,
             env_config_key: "TEST_CLI_HOME".to_string(),
+            prompt_delivery: crate::core::runner::InitialPromptDelivery::PtyStdin,
+            prompt_flag: None,
         }
     }
 
@@ -1965,8 +2132,10 @@ mod tests {
             .map(|p| p + 8)
             .expect("WAV data chunk");
         let pcm: Vec<f32> = bytes[data_pos..]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
             .collect();
         assert!(pcm.len() > 16_000, "expected >1s of 16kHz audio");
 
@@ -2065,5 +2234,66 @@ mod tests {
                 task.verbatim_prompt
             );
         }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_send_prompt_to_tab_continues_existing_tab_without_spawning_duplicate() {
+        let base = tempdir().unwrap();
+        let settings_store = SettingsStore::new(base.path().to_path_buf()).unwrap();
+        let settings = settings_store.load().unwrap();
+        let profiles = ProfileManager::new(base.path().join("profiles")).unwrap();
+        let vault = Arc::new(SkillVault::new(base.path().join("vault")).unwrap());
+        let workdir = base.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+
+        let sink = Arc::new(RecordingSink::default());
+        let browser_host = Arc::new(MockBrowserHost::default());
+        let voice = Arc::new(VoiceService::from_settings(settings.voice.clone()));
+        let router = Arc::new(MockRouter { routes: Vec::new() });
+
+        let orch = Orchestrator::with_custom_router(
+            settings_store,
+            settings,
+            profiles,
+            router,
+            None,
+            vault,
+            voice,
+            browser_host,
+            sink,
+        );
+
+        let runner = Arc::new(RecordingRunner::new("antigravity"));
+        orch.register_runner(
+            "cli:antigravity".to_string(),
+            runner.clone(),
+            Some("agy".to_string()),
+        );
+
+        let initial = orch
+            .route_and_spawn(
+                "Create a C++ project structure",
+                workdir,
+                None,
+                false,
+                Some("cli:antigravity".to_string()),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.tabs.len(), 1);
+        let tab_id = initial.tabs[0].tab_id.clone();
+
+        let updated = orch
+            .send_prompt_to_tab(&tab_id, "Now add a CMakeLists.txt file", Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(updated.tab_id, tab_id);
+        assert_eq!(orch.list_tabs().len(), 1);
+        assert_eq!(runner.spawned.lock().unwrap().len(), 1);
+        let followups = runner.followups.lock().unwrap();
+        assert_eq!(followups.len(), 1);
+        assert_eq!(followups[0].0, tab_id);
+        assert_eq!(followups[0].1, "Now add a CMakeLists.txt file");
     }
 }

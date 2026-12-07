@@ -5,6 +5,7 @@ import type {
   ApiProviderConfig,
   AppSettings,
   BrowserProviderConfig,
+  DiscoveredBrowserAccount,
   GitHubBulkImportResponse,
   GitHubVaultSource,
   ProviderConfig,
@@ -13,6 +14,7 @@ import type {
   RoutedTask,
   SshHostConfig,
   SshTestResult,
+  StoredSshKeyInfo,
   TabInfo,
   TabLimitReachedEvent,
   TabOutputEvent,
@@ -21,6 +23,7 @@ import type {
   VaultItemMeta,
   VaultKind,
   VoiceModelCatalogItem,
+  VoicePartialEvent,
   VoiceRouteResponse,
   VoiceStateEvent,
   VoiceStatusInfo,
@@ -155,6 +158,8 @@ export const FALLBACK_SETTINGS: AppSettings = {
     api_base_url: 'https://api.groq.com/openai/v1',
     api_model: 'whisper-large-v3-turbo',
     api_key: '',
+    custom_voice_apis: [],
+    active_voice_api_id: null,
   },
   ssh_hosts: [],
   custom_providers: [],
@@ -217,10 +222,66 @@ export function decodeBase64Bytes(b64: string): Uint8Array {
 }
 
 export const tauriApi = {
-  // Native OS Folder Picker
+  // Native OS Folder Picker & App Lifecycle
   async pickLocalFolder(initialDir: string | null = null): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return callCommand<string | null>('pick_local_folder', { initialDir });
+  },
+
+  async getDefaultWorkdir(): Promise<string> {
+    if (!isTauriRuntime()) return '/home';
+    return callCommand<string>('get_default_workdir', {});
+  },
+
+  killAllTabs(): Promise<void> {
+    return callCommand<void>('kill_all_tabs', {});
+  },
+
+  forceShutdown(): Promise<void> {
+    return callCommand<void>('force_shutdown', {});
+  },
+
+  // Persistent SSH Private Keys (.pem) stored in ~/.harness/ssh_keys (0600)
+  async listStoredSshKeys(): Promise<StoredSshKeyInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return callCommand<StoredSshKeyInfo[]>('list_stored_ssh_keys', {});
+  },
+
+  importSshKeyContent(
+    fileName: string,
+    content: string
+  ): Promise<StoredSshKeyInfo> {
+    return callCommand<StoredSshKeyInfo>('import_ssh_key_content', {
+      fileName,
+      content,
+    });
+  },
+
+  async pickAndImportSshKey(): Promise<StoredSshKeyInfo | null> {
+    if (!isTauriRuntime()) return null;
+    return callCommand<StoredSshKeyInfo | null>('pick_and_import_ssh_key', {});
+  },
+
+  deleteStoredSshKey(name: string): Promise<StoredSshKeyInfo[]> {
+    return callCommand<StoredSshKeyInfo[]>('delete_stored_ssh_key', { name });
+  },
+
+  async discoverBrowserAccounts(): Promise<DiscoveredBrowserAccount[]> {
+    if (!isTauriRuntime()) return [];
+    return callCommand<DiscoveredBrowserAccount[]>(
+      'discover_browser_accounts',
+      {}
+    );
+  },
+
+  importSharedBrowserAccount(accountLabel: string): Promise<AccountProfile[]> {
+    return callCommand<AccountProfile[]>('import_shared_browser_account', {
+      accountLabel,
+    });
+  },
+
+  openSharedGoogleLogin(accountLabel: string): Promise<void> {
+    return callCommand<void>('open_shared_google_login', { accountLabel });
   },
 
   // Settings & Providers
@@ -230,6 +291,12 @@ export const tauriApi = {
     return {
       ...FALLBACK_SETTINGS,
       ...loaded,
+      voice: {
+        ...FALLBACK_SETTINGS.voice,
+        ...loaded.voice,
+        custom_voice_apis: loaded.voice?.custom_voice_apis ?? [],
+        active_voice_api_id: loaded.voice?.active_voice_api_id ?? null,
+      },
       custom_providers: loaded.custom_providers ?? [],
       custom_api_providers: loaded.custom_api_providers ?? [],
       custom_browser_providers: loaded.custom_browser_providers ?? [],
@@ -317,6 +384,18 @@ export const tauriApi = {
 
   writeTabInput(tabId: string, data: string): Promise<void> {
     return callCommand<void>('write_tab_input', { tabId, data });
+  },
+
+  sendPromptToTab(params: {
+    tabId: string;
+    prompt: string;
+    skills: string[];
+  }): Promise<TabInfo> {
+    return callCommand<TabInfo>('send_prompt_to_tab', {
+      tabId: params.tabId,
+      prompt: params.prompt,
+      skills: params.skills,
+    });
   },
 
   resizeTab(tabId: string, cols: number, rows: number): Promise<void> {
@@ -492,5 +571,11 @@ export const tauriApi = {
 
   onVoiceState(handler: (evt: VoiceStateEvent) => void): Promise<UnlistenFn> {
     return subscribeEvent<VoiceStateEvent>('voice:state', handler);
+  },
+
+  onVoicePartial(
+    handler: (evt: VoicePartialEvent) => void
+  ): Promise<UnlistenFn> {
+    return subscribeEvent<VoicePartialEvent>('voice:partial', handler);
   },
 };

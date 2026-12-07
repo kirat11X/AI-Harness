@@ -10,8 +10,10 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { VoiceModelDropdown } from './VoiceModelDropdown';
 import {
   VOICE_ENGINE_LABELS,
+  type AppSettings,
   type VoiceHistoryEntry,
   type VoiceStatusInfo,
 } from '../types/harness';
@@ -19,25 +21,35 @@ import {
 interface VoicePanelProps {
   isOpen: boolean;
   onClose: () => void;
+  settings: AppSettings;
+  onSaveSettings: (next: AppSettings) => Promise<void>;
   voiceStatus: VoiceStatusInfo;
   voiceBusy: boolean;
+  voiceAudioLevel: number;
+  liveTranscript: string;
   voiceError: string | null;
   history: VoiceHistoryEntry[];
   onPushToTalk: () => Promise<void>;
   onStopAndRoute: () => Promise<void>;
   onInsertTranscript: (transcript: string) => void;
+  continueTabLabel?: string | null;
 }
 
 export const VoicePanel: React.FC<VoicePanelProps> = ({
   isOpen,
   onClose,
+  settings,
+  onSaveSettings,
   voiceStatus,
   voiceBusy,
+  voiceAudioLevel,
+  liveTranscript,
   voiceError,
   history,
   onPushToTalk,
   onStopAndRoute,
   onInsertTranscript,
+  continueTabLabel = null,
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -90,9 +102,14 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
         {/* Status Card */}
         <div className="p-4 border-b border-[#232730] space-y-3">
           <div className="p-3 rounded-lg bg-[#1a1e26] border border-[#232730] space-y-2 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-[#9ca3af]">Active STT Engine</span>
-              <span className="font-mono text-white">{engineLabel}</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#9ca3af]">Active STT Model</span>
+              <VoiceModelDropdown
+                settings={settings}
+                voiceStatus={voiceStatus}
+                onSaveSettings={onSaveSettings}
+                align="right"
+              />
             </div>
 
             <div className="flex items-center justify-between">
@@ -179,13 +196,54 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
                 onClick={() => void onStopAndRoute()}
                 disabled={voiceBusy}
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-[#10b981] hover:bg-[#059669] disabled:opacity-50 text-xs font-semibold text-[#0d0f12] cursor-pointer"
-                title="Stop recording, transcribe verbatim, and immediately route & spawn"
+                title={
+                  continueTabLabel
+                    ? `Stop recording, transcribe verbatim, and send directly into ${continueTabLabel}`
+                    : 'Stop recording, transcribe verbatim, and immediately route & spawn'
+                }
               >
                 <Send className="w-3.5 h-3.5" />
-                Stop & Auto-Route
+                {continueTabLabel
+                  ? `Stop & Send to ${continueTabLabel}`
+                  : 'Stop & Auto-Route'}
               </button>
             )}
           </div>
+
+          {voiceStatus.recording && (
+            <div className="p-3 rounded-lg bg-[#0d0f12] border border-[#f59e0b]/45 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[#fbbf24]">
+                <span className="inline-flex items-center gap-2 font-medium">
+                  <span className="inline-flex items-end gap-0.5 h-3.5">
+                    {[0.35, 0.7, 1.0, 0.75, 0.4].map((weight, i) => {
+                      const h = Math.max(
+                        20,
+                        Math.min(100, Math.round(voiceAudioLevel * weight * 120))
+                      );
+                      return (
+                        <span
+                          key={i}
+                          style={{ height: `${h}%` }}
+                          className="w-1 rounded-full bg-[#fbbf24] transition-all duration-75"
+                        />
+                      );
+                    })}
+                  </span>
+                  Live Transcript
+                </span>
+                <span className="text-[10px] text-[#9ca3af]">
+                  Typing into prompt box…
+                </span>
+              </div>
+              <p className="text-xs font-mono text-white whitespace-pre-wrap break-words min-h-[28px]">
+                {liveTranscript || (
+                  <span className="text-[#6b7280] italic">
+                    Listening… start speaking to see words appear here in real time.
+                  </span>
+                )}
+              </p>
+            </div>
+          )}
 
           {voiceError && (
             <div className="px-3 py-2 rounded-md bg-[#f59e0b]/10 border border-[#f59e0b]/35 text-xs text-[#fbbf24]">
