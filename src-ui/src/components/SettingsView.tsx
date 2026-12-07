@@ -34,6 +34,7 @@ import type {
   MoonshineArchKind,
   ProviderConfig,
   ProviderInfo,
+  SecretMetadata,
   SshHostConfig,
   SshTestResult,
   StoredSshKeyInfo,
@@ -167,6 +168,21 @@ function slugifyId(input: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
+function formatSecretBackend(backend: string): string {
+  switch (backend) {
+    case 'os_keyring':
+      return 'OS Keyring';
+    case 'encrypted_file':
+      return 'Encrypted Vault';
+    case 'memory':
+      return 'Memory Store';
+    case 'preview':
+      return 'Preview';
+    default:
+      return backend || 'Vault';
+  }
+}
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   initialTab,
   settings,
@@ -199,10 +215,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Models state
+  // Models & GitHub PAT state
   const [fetchingModels, setFetchingModels] = useState(false);
   const [installedModels, setInstalledModels] = useState<string[]>([]);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const [githubPatInput, setGithubPatInput] = useState('');
+  const [showGithubPat, setShowGithubPat] = useState(false);
+  const [githubPatBusy, setGithubPatBusy] = useState(false);
+  const [githubPatError, setGithubPatError] = useState<string | null>(null);
+  const [githubPatNotice, setGithubPatNotice] = useState<string | null>(null);
+
+  // Zero-return secret metadata cache (ref_id -> SecretMetadata)
+  const [secretMetaByRef, setSecretMetaByRef] = useState<
+    Record<string, SecretMetadata>
+  >({});
 
   // Voice state
   const [showApiKey, setShowApiKey] = useState(false);
@@ -393,6 +419,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [apiBusy, setApiBusy] = useState(false);
   const [apiRemovingId, setApiRemovingId] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [replacingApiKeyId, setReplacingApiKeyId] = useState<string | null>(
+    null
+  );
+  const [replaceApiKeyValue, setReplaceApiKeyValue] = useState('');
+  const [showReplaceApiKey, setShowReplaceApiKey] = useState(false);
+  const [apiSecretBusyRef, setApiSecretBusyRef] = useState<string | null>(null);
 
   // Web Research Browsers state
   const [addingBrowser, setAddingBrowser] = useState(false);
@@ -417,6 +449,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     [providers]
   );
 
+  const refreshSecretMetadata = async (refs: string[]) => {
+    const uniqueRefs = Array.from(new Set(refs.filter((r) => r.trim().length > 0)));
+    if (uniqueRefs.length === 0) return;
+    const results = await Promise.all(
+      uniqueRefs.map(async (refId) => {
+        try {
+          const meta = await tauriApi.getSecretMetadata(refId);
+          return [refId, meta] as const;
+        } catch {
+          return null;
+        }
+      })
+    );
+    setSecretMetaByRef((prev) => {
+      const next = { ...prev };
+      for (const entry of results) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const refs: string[] = [
+      draft.models.github_pat_secret_ref ?? 'github:pat',
+    ];
+    if (draft.voice.api_secret_ref) {
+      refs.push(draft.voice.api_secret_ref);
+    }
+    for (const api of draft.voice.custom_voice_apis ?? []) {
+      refs.push(api.secret_ref ?? `voice:custom:${api.id}`);
+    }
+    for (const cfg of draft.custom_api_providers ?? []) {
+      refs.push(cfg.secret_ref ?? `api:${cfg.id}`);
+    }
+    for (const p of groupedProviders.api) {
+      refs.push(p.target_id.startsWith('api:') ? p.target_id : `api:${p.id}`);
+    }
+    void refreshSecretMetadata(refs);
+  }, [
+    activeTab,
+    draft.models.github_pat_secret_ref,
+    draft.voice.api_secret_ref,
+    draft.voice.custom_voice_apis,
+    draft.custom_api_providers,
+    groupedProviders.api,
+  ]);
+
   const mergedApiProviders = useMemo(() => {
     const byId = new Map<
       string,
@@ -426,37 +506,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         displayName: string;
         baseUrl: string;
         model: string;
+        secretRef: string;
         hasKey: boolean;
+        secretMeta?: SecretMetadata;
       }
     >();
 
     for (const cfg of draft.custom_api_providers ?? []) {
+      const secretRef = cfg.secret_ref ?? `api:${cfg.id}`;
+      const meta = secretMetaByRef[secretRef];
       byId.set(cfg.id, {
         id: cfg.id,
         targetId: `api:${cfg.id}`,
         displayName: cfg.display_name,
         baseUrl: cfg.base_url,
         model: cfg.model,
-        hasKey: Boolean(cfg.api_key?.trim()),
+        secretRef,
+        hasKey: Boolean(meta?.configured),
+        secretMeta: meta,
       });
     }
 
     for (const p of groupedProviders.api) {
       const bareId = p.id.replace(/^api:/, '');
       if (!byId.has(bareId) && !byId.has(p.id)) {
+        const secretRef = p.target_id.startsWith('api:')
+          ? p.target_id
+          : `api:${bareId}`;
+        const meta = secretMetaByRef[secretRef];
         byId.set(p.id, {
           id: p.id,
           targetId: p.target_id,
           displayName: p.display_name,
           baseUrl: p.target_url ?? '',
           model: p.model ?? '',
-          hasKey: true,
+          secretRef,
+          hasKey: Boolean(meta?.configured),
+          secretMeta: meta,
         });
       }
     }
 
     return Array.from(byId.values());
-  }, [draft.custom_api_providers, groupedProviders.api]);
+  }, [draft.custom_api_providers, groupedProviders.api, secretMetaByRef]);
 
   useEffect(() => {
     setDraft(settings);
@@ -503,6 +595,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleSaveGithubPat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanPat = githubPatInput.trim();
+    if (!cleanPat) {
+      setGithubPatError('Please paste a GitHub Personal Access Token.');
+      return;
+    }
+    const refId = 'github:pat';
+    setGithubPatBusy(true);
+    setGithubPatError(null);
+    setGithubPatNotice(null);
+    try {
+      const meta = await tauriApi.setSecret(refId, cleanPat);
+      setSecretMetaByRef((prev) => ({ ...prev, [refId]: meta }));
+      const nextSettings: AppSettings = {
+        ...draft,
+        models: {
+          ...draft.models,
+          github_pat_secret_ref: refId,
+        },
+      };
+      setDraft(nextSettings);
+      await onSaveSettings(nextSettings);
+      setDirty(false);
+      setGithubPatInput('');
+      setGithubPatNotice(
+        `GitHub PAT stored in ${formatSecretBackend(meta.backend)}.`
+      );
+    } catch (err) {
+      setGithubPatError(formatError(err));
+    } finally {
+      setGithubPatBusy(false);
+    }
+  };
+
+  const handleClearGithubPat = async () => {
+    const refId = draft.models.github_pat_secret_ref ?? 'github:pat';
+    setGithubPatBusy(true);
+    setGithubPatError(null);
+    setGithubPatNotice(null);
+    try {
+      await tauriApi.deleteSecret(refId);
+      await refreshSecretMetadata([refId, 'github:pat']);
+      const nextSettings: AppSettings = {
+        ...draft,
+        models: {
+          ...draft.models,
+          github_pat_secret_ref: null,
+        },
+      };
+      setDraft(nextSettings);
+      await onSaveSettings(nextSettings);
+      setDirty(false);
+      setGithubPatNotice('GitHub PAT cleared from secret vault.');
+    } catch (err) {
+      setGithubPatError(formatError(err));
+    } finally {
+      setGithubPatBusy(false);
+    }
+  };
+
   const handleVoiceApiPresetPick = (provider: VoiceApiProvider) => {
     setVoiceApiProvider(provider);
     if (provider !== 'custom') {
@@ -526,6 +679,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleSelectSavedVoiceApi = async (api: CustomVoiceApiConfig) => {
+    const secretRef = api.secret_ref ?? `voice:custom:${api.id}`;
     const nextSettings: AppSettings = {
       ...draft,
       voice: {
@@ -535,7 +689,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         api_provider: api.provider,
         api_base_url: api.base_url,
         api_model: api.model,
-        api_key: api.api_key,
+        api_key: '',
+        api_secret_ref: secretRef,
       },
     };
     setDraft(nextSettings);
@@ -561,10 +716,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setVoiceApiFormError('API Base URL and Model Name are required.');
       return;
     }
-    if (!cleanKey) {
-      setVoiceApiFormError('Please paste your API key.');
-      return;
-    }
 
     const existingList = draft.voice.custom_voice_apis ?? [];
     let resolvedId = editingVoiceApiId;
@@ -578,13 +729,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       resolvedId = candidate;
     }
 
+    const existingItem = editingVoiceApiId
+      ? existingList.find((a) => a.id === editingVoiceApiId)
+      : undefined;
+    const secretRef = existingItem?.secret_ref ?? `voice:custom:${resolvedId}`;
+    const hasExistingSecret = Boolean(secretMetaByRef[secretRef]?.configured);
+
+    if (!cleanKey && (!editingVoiceApiId || !hasExistingSecret)) {
+      setVoiceApiFormError('Please paste your API key.');
+      return;
+    }
+
+    try {
+      if (cleanKey) {
+        const meta = await tauriApi.setSecret(secretRef, cleanKey);
+        setSecretMetaByRef((prev) => ({ ...prev, [secretRef]: meta }));
+      }
+    } catch (err) {
+      setVoiceApiFormError(formatError(err));
+      return;
+    }
+
     const entry: CustomVoiceApiConfig = {
       id: resolvedId,
       label: cleanLabel,
       provider: voiceApiProvider,
       base_url: cleanUrl,
       model: cleanModel,
-      api_key: cleanKey,
+      api_key: '',
+      secret_ref: secretRef,
     };
 
     const nextList = editingVoiceApiId
@@ -601,7 +774,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         api_provider: entry.provider,
         api_base_url: entry.base_url,
         api_model: entry.model,
-        api_key: entry.api_key,
+        api_key: '',
+        api_secret_ref: secretRef,
       },
     };
 
@@ -610,19 +784,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       await onSaveSettings(nextSettings);
       setDirty(false);
-      setSaveToast(`Saved Voice API '${entry.label}' persistently.`);
+      setSaveToast(`Saved Voice API '${entry.label}' securely.`);
     } catch (err) {
       setDirty(true);
       setSaveError(formatError(err));
     }
   };
 
+  const handleClearVoiceApiKey = async (api: CustomVoiceApiConfig) => {
+    const secretRef = api.secret_ref ?? `voice:custom:${api.id}`;
+    setVoiceModelError(null);
+    try {
+      await tauriApi.deleteSecret(secretRef);
+      await refreshSecretMetadata([secretRef]);
+      setSaveToast(`Cleared stored key for '${api.label}'.`);
+    } catch (err) {
+      setVoiceModelError(formatError(err));
+    }
+  };
+
   const handleDeleteCustomVoiceApi = async (apiId: string) => {
     const existingList = draft.voice.custom_voice_apis ?? [];
+    const targetApi = existingList.find((a) => a.id === apiId);
+    const deletedRef = targetApi?.secret_ref ?? `voice:custom:${apiId}`;
     const remaining = existingList.filter((a) => a.id !== apiId);
     const deletingActive =
       draft.voice.engine === 'api' && draft.voice.active_voice_api_id === apiId;
     const fallbackApi = remaining[0] ?? null;
+
+    await tauriApi.deleteSecret(deletedRef).catch(() => {});
 
     const nextVoice = deletingActive
       ? fallbackApi
@@ -634,13 +824,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             api_provider: fallbackApi.provider,
             api_base_url: fallbackApi.base_url,
             api_model: fallbackApi.model,
-            api_key: fallbackApi.api_key,
+            api_key: '',
+            api_secret_ref:
+              fallbackApi.secret_ref ?? `voice:custom:${fallbackApi.id}`,
           }
         : {
             ...draft.voice,
             engine: 'moonshine' as const,
             custom_voice_apis: remaining,
             active_voice_api_id: null,
+            api_key: '',
+            api_secret_ref: null,
           }
       : {
           ...draft.voice,
@@ -654,6 +848,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     try {
       await onSaveSettings(nextSettings);
+      await refreshSecretMetadata([deletedRef]);
       setDirty(false);
       setSaveToast('Deleted saved Voice API.');
     } catch (err) {
@@ -818,15 +1013,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ) {
       return;
     }
+    const secretRef = `api:${id}`;
     setApiBusy(true);
     setApiError(null);
     try {
+      const meta = await tauriApi.setSecret(secretRef, apiKey.trim());
+      setSecretMetaByRef((prev) => ({ ...prev, [secretRef]: meta }));
       const config: ApiProviderConfig = {
         id,
         display_name: apiDisplayName.trim(),
         base_url: apiBaseUrl.trim(),
         model: apiModel.trim(),
-        api_key: apiKey.trim(),
+        api_key: '',
+        secret_ref: secretRef,
         system_prompt: apiSystemPrompt.trim() ? apiSystemPrompt.trim() : null,
       };
       await onRegisterApiProvider(config);
@@ -841,11 +1040,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleReplaceApiSecret = async (
+    e: React.FormEvent,
+    secretRef: string
+  ) => {
+    e.preventDefault();
+    const cleanKey = replaceApiKeyValue.trim();
+    if (!cleanKey) {
+      setApiError('Please paste a new API key.');
+      return;
+    }
+    setApiSecretBusyRef(secretRef);
+    setApiError(null);
+    try {
+      const meta = await tauriApi.setSecret(secretRef, cleanKey);
+      setSecretMetaByRef((prev) => ({ ...prev, [secretRef]: meta }));
+      setReplacingApiKeyId(null);
+      setReplaceApiKeyValue('');
+      setShowReplaceApiKey(false);
+      setSaveToast(
+        `Updated secret (${meta.masked_hint ?? '••••'}) in ${formatSecretBackend(meta.backend)}.`
+      );
+    } catch (err) {
+      setApiError(formatError(err));
+    } finally {
+      setApiSecretBusyRef(null);
+    }
+  };
+
+  const handleClearApiSecret = async (secretRef: string) => {
+    setApiSecretBusyRef(secretRef);
+    setApiError(null);
+    try {
+      await tauriApi.deleteSecret(secretRef);
+      await refreshSecretMetadata([secretRef]);
+      if (replacingApiKeyId === secretRef) {
+        setReplacingApiKeyId(null);
+        setReplaceApiKeyValue('');
+      }
+      setSaveToast('Cleared API key from secret vault.');
+    } catch (err) {
+      setApiError(formatError(err));
+    } finally {
+      setApiSecretBusyRef(null);
+    }
+  };
+
   const handleRemoveApi = async (providerId: string) => {
     setApiRemovingId(providerId);
     setApiError(null);
     try {
       await onRemoveApiProvider(providerId);
+      const bare = providerId.replace(/^api:/, '');
+      await refreshSecretMetadata([`api:${bare}`]);
     } catch (err) {
       setApiError(formatError(err));
     } finally {
@@ -1205,6 +1452,119 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     prompt prose.
                   </p>
                 </div>
+
+                {/* GitHub Personal Access Token (PAT) */}
+                {(() => {
+                  const patRef =
+                    draft.models.github_pat_secret_ref ?? 'github:pat';
+                  const patMeta = secretMetaByRef[patRef];
+                  const isConfigured = Boolean(patMeta?.configured);
+                  return (
+                    <div className="p-4 rounded-xl bg-[#13161b] border border-[#232730] space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                            <KeyRound className="w-4 h-4 text-[#10b981]" />
+                            GitHub Personal Access Token (Optional)
+                          </h3>
+                          <p className="text-xs text-[#9ca3af] mt-0.5">
+                            Increases GitHub API rate limits from 60 to 5,000
+                            requests/hour for repository, issue, and PR
+                            ingestion. Stored in OS Keyring / Encrypted Vault
+                            (never in{' '}
+                            <code className="font-mono text-[#d1d5db]">
+                              settings.json
+                            </code>
+                            ).
+                          </p>
+                        </div>
+
+                        {isConfigured ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#10b981]/15 border border-[#10b981]/35 text-[11px] font-medium text-[#34d399]">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Configured ({patMeta?.masked_hint ?? '••••'}) ·{' '}
+                            {formatSecretBackend(patMeta?.backend ?? 'vault')}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1a1e26] border border-[#232730] text-[11px] text-[#9ca3af]">
+                            Not configured
+                          </span>
+                        )}
+                      </div>
+
+                      <form
+                        onSubmit={(e) => void handleSaveGithubPat(e)}
+                        className="flex flex-wrap items-center gap-2"
+                      >
+                        <div className="relative flex-1 min-w-[240px]">
+                          <input
+                            type={showGithubPat ? 'text' : 'password'}
+                            value={githubPatInput}
+                            onChange={(e) => setGithubPatInput(e.target.value)}
+                            placeholder={
+                              isConfigured
+                                ? 'Paste new PAT to replace stored token (ghp_... / github_pat_...)'
+                                : 'Paste GitHub PAT (ghp_... or github_pat_...)'
+                            }
+                            className="w-full pl-3 pr-9 py-2 rounded-lg bg-[#1a1e26] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-white placeholder-[#6b7280]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowGithubPat((v) => !v)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#9ca3af] hover:text-white cursor-pointer"
+                            title={
+                              showGithubPat
+                                ? 'Hide GitHub PAT'
+                                : 'Show GitHub PAT'
+                            }
+                          >
+                            {showGithubPat ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={githubPatBusy || !githubPatInput.trim()}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#3b82f6] hover:bg-[#2563eb] disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          {githubPatBusy
+                            ? 'Saving…'
+                            : isConfigured
+                              ? 'Replace Key'
+                              : 'Save PAT'}
+                        </button>
+
+                        {isConfigured && (
+                          <button
+                            type="button"
+                            disabled={githubPatBusy}
+                            onClick={() => void handleClearGithubPat()}
+                            className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-[#1a1e26] hover:bg-[#ef4444]/15 border border-[#232730] hover:border-[#ef4444]/40 text-xs text-[#d1d5db] hover:text-[#f87171] cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Clear Key
+                          </button>
+                        )}
+                      </form>
+
+                      {githubPatNotice && (
+                        <div className="text-xs text-[#34d399]">
+                          {githubPatNotice}
+                        </div>
+                      )}
+                      {githubPatError && (
+                        <div className="text-xs text-[#fca5a5] font-mono">
+                          {githubPatError}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </section>
             )}
 
@@ -1555,6 +1915,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         const isSelected =
                           draft.voice.engine === 'api' &&
                           draft.voice.active_voice_api_id === api.id;
+                        const secretRef =
+                          api.secret_ref ?? `voice:custom:${api.id}`;
+                        const secretMeta = secretMetaByRef[secretRef];
+                        const hasKey = Boolean(secretMeta?.configured);
                         return (
                           <div
                             key={api.id}
@@ -1583,16 +1947,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                   <span className="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-[#a855f7]/15 text-[#c084fc] border-[#a855f7]/35 uppercase">
                                     {api.provider}
                                   </span>
-                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#10b981]/15 border border-[#10b981]/30 text-[10px] text-[#34d399]">
-                                    <CheckCircle2 className="w-2.5 h-2.5" />
-                                    Saved
-                                  </span>
+                                  {hasKey ? (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#10b981]/15 border border-[#10b981]/30 text-[10px] text-[#34d399]">
+                                      <CheckCircle2 className="w-2.5 h-2.5" />
+                                      Configured (
+                                      {secretMeta?.masked_hint ?? '••••'}) ·{' '}
+                                      {formatSecretBackend(
+                                        secretMeta?.backend ?? 'vault'
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#f59e0b]/15 border border-[#f59e0b]/35 text-[10px] text-[#fbbf24]">
+                                      Key not configured
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] font-mono text-[#d1d5db] mt-1 truncate">
                                   model: {api.model}
                                 </div>
                                 <div className="text-[10px] font-mono text-[#6b7280] truncate">
-                                  {api.base_url} • key saved
+                                  {api.base_url}
                                 </div>
                               </div>
                             </div>
@@ -1601,6 +1975,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               className="flex items-center gap-1.5 shrink-0"
                               onClick={(e) => e.stopPropagation()}
                             >
+                              {hasKey && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleClearVoiceApiKey(api)
+                                  }
+                                  title={`Clear stored key for ${api.label}`}
+                                  className="px-2 py-1 rounded-md bg-[#0d0f12] hover:bg-[#f59e0b]/15 border border-[#232730] hover:border-[#f59e0b]/40 text-[10px] text-[#9ca3af] hover:text-[#fbbf24] cursor-pointer"
+                                >
+                                  Clear Key
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1609,11 +1995,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                   setVoiceApiProvider(api.provider);
                                   setVoiceApiBaseUrl(api.base_url);
                                   setVoiceApiModel(api.model);
-                                  setVoiceApiKey(api.api_key);
+                                  setVoiceApiKey('');
                                   setVoiceApiFormError(null);
                                   setAddingVoiceApi(true);
                                 }}
-                                title={`Edit ${api.label}`}
+                                title={
+                                  hasKey
+                                    ? `Edit or replace key for ${api.label}`
+                                    : `Set key for ${api.label}`
+                                }
                                 className="p-1.5 rounded-md bg-[#0d0f12] hover:bg-[#232730] border border-[#232730] text-[#9ca3af] hover:text-white cursor-pointer"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
@@ -1725,14 +2115,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                       <div>
                         <label className="block text-[11px] text-[#9ca3af] mb-1">
-                          API Key
+                          {editingVoiceApiId
+                            ? 'Replace API Key (leave blank to keep stored key)'
+                            : 'API Key'}
                         </label>
                         <div className="relative">
                           <input
                             type={showApiKey ? 'text' : 'password'}
                             value={voiceApiKey}
                             onChange={(e) => setVoiceApiKey(e.target.value)}
-                            placeholder="gsk_... or sk-... or Sarvam subscription key"
+                            placeholder={
+                              editingVoiceApiId
+                                ? 'Paste new key to replace existing vaulted secret'
+                                : 'gsk_... or sk-... or Sarvam subscription key'
+                            }
                             className="w-full pl-2.5 pr-9 py-1.5 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#a855f7] outline-none text-xs font-mono text-white"
                           />
                           <button
@@ -2636,45 +3032,159 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {mergedApiProviders.map((api) => (
-                        <div
-                          key={api.id}
-                          className="p-3 rounded-lg bg-[#0d0f12] border border-[#232730] flex flex-wrap items-center justify-between gap-3"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Cpu className="w-3.5 h-3.5 text-[#c084fc] shrink-0" />
-                              <span className="text-xs font-semibold text-white">
-                                {api.displayName}
-                              </span>
-                              <span className="px-1.5 py-0.2 rounded bg-[#a855f7]/15 border border-[#a855f7]/35 text-[10px] font-mono text-[#e9d5ff]">
-                                {api.targetId}
-                              </span>
-                              {api.model && (
-                                <span className="px-1.5 py-0.2 rounded bg-[#1a1e26] border border-[#232730] text-[10px] font-mono text-[#7dd3fc]">
-                                  {api.model}
-                                </span>
-                              )}
-                            </div>
-                            {api.baseUrl && (
-                              <div className="text-[11px] font-mono text-[#6b7280] truncate">
-                                {api.baseUrl}
+                      {mergedApiProviders.map((api) => {
+                        const isReplacing =
+                          replacingApiKeyId === api.secretRef;
+                        const secretBusy = apiSecretBusyRef === api.secretRef;
+                        return (
+                          <div
+                            key={api.id}
+                            className="p-3 rounded-lg bg-[#0d0f12] border border-[#232730] space-y-2.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Cpu className="w-3.5 h-3.5 text-[#c084fc] shrink-0" />
+                                  <span className="text-xs font-semibold text-white">
+                                    {api.displayName}
+                                  </span>
+                                  <span className="px-1.5 py-0.2 rounded bg-[#a855f7]/15 border border-[#a855f7]/35 text-[10px] font-mono text-[#e9d5ff]">
+                                    {api.targetId}
+                                  </span>
+                                  {api.model && (
+                                    <span className="px-1.5 py-0.2 rounded bg-[#1a1e26] border border-[#232730] text-[10px] font-mono text-[#7dd3fc]">
+                                      {api.model}
+                                    </span>
+                                  )}
+                                  {api.hasKey ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#10b981]/15 border border-[#10b981]/30 text-[10px] text-[#34d399]">
+                                      <CheckCircle2 className="w-2.5 h-2.5" />
+                                      Configured (
+                                      {api.secretMeta?.masked_hint ?? '••••'}) ·{' '}
+                                      {formatSecretBackend(
+                                        api.secretMeta?.backend ?? 'vault'
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#f59e0b]/15 border border-[#f59e0b]/35 text-[10px] text-[#fbbf24]">
+                                      Key not configured
+                                    </span>
+                                  )}
+                                </div>
+                                {api.baseUrl && (
+                                  <div className="text-[11px] font-mono text-[#6b7280] truncate">
+                                    {api.baseUrl}
+                                  </div>
+                                )}
                               </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={secretBusy}
+                                  onClick={() => {
+                                    if (isReplacing) {
+                                      setReplacingApiKeyId(null);
+                                      setReplaceApiKeyValue('');
+                                      setShowReplaceApiKey(false);
+                                    } else {
+                                      setReplacingApiKeyId(api.secretRef);
+                                      setReplaceApiKeyValue('');
+                                      setShowReplaceApiKey(false);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1a1e26] hover:bg-[#232730] border border-[#232730] text-[11px] text-[#d1d5db] hover:text-white cursor-pointer disabled:opacity-50"
+                                >
+                                  <KeyRound className="w-3 h-3 text-[#c084fc]" />
+                                  {isReplacing
+                                    ? 'Cancel'
+                                    : api.hasKey
+                                      ? 'Replace Key'
+                                      : 'Set Key'}
+                                </button>
+
+                                {api.hasKey && (
+                                  <button
+                                    type="button"
+                                    disabled={secretBusy}
+                                    onClick={() =>
+                                      void handleClearApiSecret(api.secretRef)
+                                    }
+                                    title="Clear stored API key"
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1a1e26] hover:bg-[#f59e0b]/15 border border-[#232730] hover:border-[#f59e0b]/40 text-[11px] text-[#9ca3af] hover:text-[#fbbf24] cursor-pointer disabled:opacity-50"
+                                  >
+                                    Clear Key
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  disabled={apiRemovingId === api.id}
+                                  onClick={() => void handleRemoveApi(api.id)}
+                                  title="Remove Custom API provider"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1a1e26] hover:bg-[#ef4444]/15 border border-[#232730] hover:border-[#ef4444]/40 text-[11px] text-[#9ca3af] hover:text-[#f87171] cursor-pointer disabled:opacity-50"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  {apiRemovingId === api.id
+                                    ? 'Removing…'
+                                    : 'Remove'}
+                                </button>
+                              </div>
+                            </div>
+
+                            {isReplacing && (
+                              <form
+                                onSubmit={(e) =>
+                                  void handleReplaceApiSecret(e, api.secretRef)
+                                }
+                                className="pt-2 border-t border-[#232730] flex flex-wrap items-center gap-2"
+                              >
+                                <div className="relative flex-1 min-w-[200px]">
+                                  <input
+                                    type={
+                                      showReplaceApiKey ? 'text' : 'password'
+                                    }
+                                    value={replaceApiKeyValue}
+                                    onChange={(e) =>
+                                      setReplaceApiKeyValue(e.target.value)
+                                    }
+                                    placeholder="Paste new API key (sk-...)"
+                                    autoFocus
+                                    className="w-full pl-2.5 pr-8 py-1.5 rounded-md bg-[#1a1e26] border border-[#232730] focus:border-[#a855f7] outline-none text-xs font-mono text-white"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setShowReplaceApiKey((v) => !v)
+                                    }
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[#9ca3af] hover:text-white cursor-pointer"
+                                    title={
+                                      showReplaceApiKey
+                                        ? 'Hide API key'
+                                        : 'Show API key'
+                                    }
+                                  >
+                                    {showReplaceApiKey ? (
+                                      <EyeOff className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <Eye className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                </div>
+                                <button
+                                  type="submit"
+                                  disabled={
+                                    secretBusy || !replaceApiKeyValue.trim()
+                                  }
+                                  className="px-3 py-1.5 rounded-md bg-[#a855f7] hover:bg-[#9333ea] disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                                >
+                                  {secretBusy ? 'Saving…' : 'Save Key'}
+                                </button>
+                              </form>
                             )}
                           </div>
-
-                          <button
-                            type="button"
-                            disabled={apiRemovingId === api.id}
-                            onClick={() => void handleRemoveApi(api.id)}
-                            title="Remove Custom API provider"
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1a1e26] hover:bg-[#ef4444]/15 border border-[#232730] hover:border-[#ef4444]/40 text-[11px] text-[#9ca3af] hover:text-[#f87171] cursor-pointer disabled:opacity-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            {apiRemovingId === api.id ? 'Removing…' : 'Remove'}
-                          </button>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

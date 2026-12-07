@@ -11,13 +11,12 @@ name = "ai_harness_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = ["isolation"] }
 
 [dependencies]
-tauri = { version = "2.13", features = [] }
+tauri = { version = "2.13", features = ["isolation"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-clipboard-manager = "2"
-tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 
 portable-pty = "0.9"
 tokio = { version = "1", features = ["full"] }
@@ -31,6 +30,14 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 base64 = "0.22"
+keyring-core = "1.1"
+secrecy = "0.10"
+zeroize = { version = "1.9", features = ["derive"] }
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+aho-corasick = "1.1"
+sha2 = "0.11"
+rand = "0.9"
 
 # Phase 4 local voice dependencies (enabled via `local-voice` / `moonshine-voice` features)
 whisper-rs = { version = "0.16", optional = true }
@@ -45,7 +52,14 @@ moonshine-voice = ["dep:moonshine-rs"]
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+
 [target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",

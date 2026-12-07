@@ -177,6 +177,618 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the create_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-profile",
+          "markdownDescription": "Enables the create_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-secret",
+          "markdownDescription": "Enables the delete_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_stored_ssh_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-stored-ssh-key",
+          "markdownDescription": "Enables the delete_stored_ssh_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the discover_browser_accounts command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-discover-browser-accounts",
+          "markdownDescription": "Enables the discover_browser_accounts command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_voice_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-voice-model",
+          "markdownDescription": "Enables the download_voice_model command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the force_shutdown command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-force-shutdown",
+          "markdownDescription": "Enables the force_shutdown command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_default_workdir command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-default-workdir",
+          "markdownDescription": "Enables the get_default_workdir command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_secret_metadata command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-secret-metadata",
+          "markdownDescription": "Enables the get_secret_metadata command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-settings",
+          "markdownDescription": "Enables the get_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the import_shared_browser_account command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-import-shared-browser-account",
+          "markdownDescription": "Enables the import_shared_browser_account command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the import_ssh_key_content command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-import-ssh-key-content",
+          "markdownDescription": "Enables the import_ssh_key_content command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the kill_all_tabs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-kill-all-tabs",
+          "markdownDescription": "Enables the kill_all_tabs command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the kill_tab command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-kill-tab",
+          "markdownDescription": "Enables the kill_tab command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_ollama_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-ollama-models",
+          "markdownDescription": "Enables the list_ollama_models command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_profiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-profiles",
+          "markdownDescription": "Enables the list_profiles command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_providers command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-providers",
+          "markdownDescription": "Enables the list_providers command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_stored_ssh_keys command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-stored-ssh-keys",
+          "markdownDescription": "Enables the list_stored_ssh_keys command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_tabs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-tabs",
+          "markdownDescription": "Enables the list_tabs command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_voice_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-voice-models",
+          "markdownDescription": "Enables the list_voice_models command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the mark_profile_ready command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mark-profile-ready",
+          "markdownDescription": "Enables the mark_profile_ready command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_browser_login command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-browser-login",
+          "markdownDescription": "Enables the open_browser_login command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_shared_google_login command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-shared-google-login",
+          "markdownDescription": "Enables the open_shared_google_login command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pick_and_import_ssh_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-and-import-ssh-key",
+          "markdownDescription": "Enables the pick_and_import_ssh_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pick_local_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-local-folder",
+          "markdownDescription": "Enables the pick_local_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the preview_route command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-preview-route",
+          "markdownDescription": "Enables the preview_route command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_api_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-api-provider",
+          "markdownDescription": "Enables the register_api_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_browser_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-browser-provider",
+          "markdownDescription": "Enables the register_browser_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_cli_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-cli-provider",
+          "markdownDescription": "Enables the register_cli_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_api_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-api-provider",
+          "markdownDescription": "Enables the remove_api_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_browser_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-browser-provider",
+          "markdownDescription": "Enables the remove_browser_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resize_tab command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resize-tab",
+          "markdownDescription": "Enables the resize_tab command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the route_and_spawn command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-route-and-spawn",
+          "markdownDescription": "Enables the route_and_spawn command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_research_to_vault command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-research-to-vault",
+          "markdownDescription": "Enables the save_research_to_vault command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-settings",
+          "markdownDescription": "Enables the save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the send_prompt_to_tab command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-send-prompt-to-tab",
+          "markdownDescription": "Enables the send_prompt_to_tab command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-secret",
+          "markdownDescription": "Enables the set_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the switch_tab_account command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-switch-tab-account",
+          "markdownDescription": "Enables the switch_tab_account command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the test_ssh_host command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-test-ssh-host",
+          "markdownDescription": "Enables the test_ssh_host command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-delete",
+          "markdownDescription": "Enables the vault_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_get command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-get",
+          "markdownDescription": "Enables the vault_get command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_import_github_repos command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-import-github-repos",
+          "markdownDescription": "Enables the vault_import_github_repos command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-list",
+          "markdownDescription": "Enables the vault_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_list_github_sources command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-list-github-sources",
+          "markdownDescription": "Enables the vault_list_github_sources command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_remove_github_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-remove-github-source",
+          "markdownDescription": "Enables the vault_remove_github_source command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_sync_github_sources command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-sync-github-sources",
+          "markdownDescription": "Enables the vault_sync_github_sources command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vault_upsert command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vault-upsert",
+          "markdownDescription": "Enables the vault_upsert command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the voice_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-voice-start",
+          "markdownDescription": "Enables the voice_start command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the voice_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-voice-status",
+          "markdownDescription": "Enables the voice_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the voice_stop_and_route command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-voice-stop-and-route",
+          "markdownDescription": "Enables the voice_stop_and_route command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the voice_stop_and_transcribe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-voice-stop-and-transcribe",
+          "markdownDescription": "Enables the voice_stop_and_transcribe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the write_tab_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-write-tab-input",
+          "markdownDescription": "Enables the write_tab_input command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-profile",
+          "markdownDescription": "Denies the create_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-secret",
+          "markdownDescription": "Denies the delete_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_stored_ssh_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-stored-ssh-key",
+          "markdownDescription": "Denies the delete_stored_ssh_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the discover_browser_accounts command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-discover-browser-accounts",
+          "markdownDescription": "Denies the discover_browser_accounts command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_voice_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-voice-model",
+          "markdownDescription": "Denies the download_voice_model command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the force_shutdown command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-force-shutdown",
+          "markdownDescription": "Denies the force_shutdown command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_default_workdir command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-default-workdir",
+          "markdownDescription": "Denies the get_default_workdir command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_secret_metadata command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-secret-metadata",
+          "markdownDescription": "Denies the get_secret_metadata command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-settings",
+          "markdownDescription": "Denies the get_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the import_shared_browser_account command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-import-shared-browser-account",
+          "markdownDescription": "Denies the import_shared_browser_account command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the import_ssh_key_content command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-import-ssh-key-content",
+          "markdownDescription": "Denies the import_ssh_key_content command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the kill_all_tabs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-kill-all-tabs",
+          "markdownDescription": "Denies the kill_all_tabs command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the kill_tab command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-kill-tab",
+          "markdownDescription": "Denies the kill_tab command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_ollama_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-ollama-models",
+          "markdownDescription": "Denies the list_ollama_models command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_profiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-profiles",
+          "markdownDescription": "Denies the list_profiles command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_providers command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-providers",
+          "markdownDescription": "Denies the list_providers command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_stored_ssh_keys command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-stored-ssh-keys",
+          "markdownDescription": "Denies the list_stored_ssh_keys command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_tabs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-tabs",
+          "markdownDescription": "Denies the list_tabs command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_voice_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-voice-models",
+          "markdownDescription": "Denies the list_voice_models command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mark_profile_ready command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mark-profile-ready",
+          "markdownDescription": "Denies the mark_profile_ready command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_browser_login command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-browser-login",
+          "markdownDescription": "Denies the open_browser_login command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_shared_google_login command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-shared-google-login",
+          "markdownDescription": "Denies the open_shared_google_login command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pick_and_import_ssh_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-and-import-ssh-key",
+          "markdownDescription": "Denies the pick_and_import_ssh_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pick_local_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-local-folder",
+          "markdownDescription": "Denies the pick_local_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the preview_route command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-preview-route",
+          "markdownDescription": "Denies the preview_route command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_api_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-api-provider",
+          "markdownDescription": "Denies the register_api_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_browser_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-browser-provider",
+          "markdownDescription": "Denies the register_browser_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_cli_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-cli-provider",
+          "markdownDescription": "Denies the register_cli_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_api_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-api-provider",
+          "markdownDescription": "Denies the remove_api_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_browser_provider command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-browser-provider",
+          "markdownDescription": "Denies the remove_browser_provider command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resize_tab command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resize-tab",
+          "markdownDescription": "Denies the resize_tab command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the route_and_spawn command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-route-and-spawn",
+          "markdownDescription": "Denies the route_and_spawn command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_research_to_vault command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-research-to-vault",
+          "markdownDescription": "Denies the save_research_to_vault command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-settings",
+          "markdownDescription": "Denies the save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the send_prompt_to_tab command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-send-prompt-to-tab",
+          "markdownDescription": "Denies the send_prompt_to_tab command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-secret",
+          "markdownDescription": "Denies the set_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the switch_tab_account command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-switch-tab-account",
+          "markdownDescription": "Denies the switch_tab_account command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the test_ssh_host command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-test-ssh-host",
+          "markdownDescription": "Denies the test_ssh_host command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-delete",
+          "markdownDescription": "Denies the vault_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_get command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-get",
+          "markdownDescription": "Denies the vault_get command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_import_github_repos command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-import-github-repos",
+          "markdownDescription": "Denies the vault_import_github_repos command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-list",
+          "markdownDescription": "Denies the vault_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_list_github_sources command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-list-github-sources",
+          "markdownDescription": "Denies the vault_list_github_sources command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_remove_github_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-remove-github-source",
+          "markdownDescription": "Denies the vault_remove_github_source command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_sync_github_sources command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-sync-github-sources",
+          "markdownDescription": "Denies the vault_sync_github_sources command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vault_upsert command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vault-upsert",
+          "markdownDescription": "Denies the vault_upsert command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the voice_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-voice-start",
+          "markdownDescription": "Denies the voice_start command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the voice_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-voice-status",
+          "markdownDescription": "Denies the voice_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the voice_stop_and_route command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-voice-stop-and-route",
+          "markdownDescription": "Denies the voice_stop_and_route command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the voice_stop_and_transcribe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-voice-stop-and-transcribe",
+          "markdownDescription": "Denies the voice_stop_and_transcribe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the write_tab_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-write-tab-input",
+          "markdownDescription": "Denies the write_tab_input command without any pre-configured scope."
+        },
+        {
           "description": "No features are enabled by default, as we believe\nthe clipboard can be inherently dangerous and it is \napplication specific if read and/or write access is needed.\n\nClipboard interaction needs to be explicitly enabled.\n",
           "type": "string",
           "const": "clipboard-manager:default",
@@ -2455,60 +3067,6 @@
           "type": "string",
           "const": "global-shortcut:deny-unregister-all",
           "markdownDescription": "Denies the unregister_all command without any pre-configured scope."
-        },
-        {
-          "description": "### Default Permissions\n\nThis permission set configures what kind of\ndatabase operations are available from the sql plugin.\n\n### Granted Permissions\n\nAll reading related operations are enabled.\nAlso allows to load or close a connection.\n\n\n#### This default permission set includes:\n\n- `allow-close`\n- `allow-load`\n- `allow-select`",
-          "type": "string",
-          "const": "sql:default",
-          "markdownDescription": "### Default Permissions\n\nThis permission set configures what kind of\ndatabase operations are available from the sql plugin.\n\n### Granted Permissions\n\nAll reading related operations are enabled.\nAlso allows to load or close a connection.\n\n\n#### This default permission set includes:\n\n- `allow-close`\n- `allow-load`\n- `allow-select`"
-        },
-        {
-          "description": "Enables the close command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:allow-close",
-          "markdownDescription": "Enables the close command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the execute command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:allow-execute",
-          "markdownDescription": "Enables the execute command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the load command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:allow-load",
-          "markdownDescription": "Enables the load command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the select command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:allow-select",
-          "markdownDescription": "Enables the select command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the close command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:deny-close",
-          "markdownDescription": "Denies the close command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the execute command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:deny-execute",
-          "markdownDescription": "Denies the execute command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the load command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:deny-load",
-          "markdownDescription": "Denies the load command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the select command without any pre-configured scope.",
-          "type": "string",
-          "const": "sql:deny-select",
-          "markdownDescription": "Denies the select command without any pre-configured scope."
         }
       ]
     },

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-write-tab-input"
+description = "Enables the write_tab_input command without any pre-configured scope."
+commands.allow = ["write_tab_input"]
+
+[[permission]]
+identifier = "deny-write-tab-input"
+description = "Denies the write_tab_input command without any pre-configured scope."
+commands.deny = ["write_tab_input"]

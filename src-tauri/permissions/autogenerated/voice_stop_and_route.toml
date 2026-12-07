@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-voice-stop-and-route"
+description = "Enables the voice_stop_and_route command without any pre-configured scope."
+commands.allow = ["voice_stop_and_route"]
+
+[[permission]]
+identifier = "deny-voice-stop-and-route"
+description = "Denies the voice_stop_and_route command without any pre-configured scope."
+commands.deny = ["voice_stop_and_route"]

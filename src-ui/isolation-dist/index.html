@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>AI Harness IPC Isolation</title></head>
+  <body>
+    <script>
+      window.__TAURI_ISOLATION_HOOK__ = (payload) => {
+        if (!payload || typeof payload !== 'object') return null;
+        return payload;
+      };
+    </script>
+  </body>
+</html>

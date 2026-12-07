@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-browser-provider"
+description = "Enables the remove_browser_provider command without any pre-configured scope."
+commands.allow = ["remove_browser_provider"]
+
+[[permission]]
+identifier = "deny-remove-browser-provider"
+description = "Denies the remove_browser_provider command without any pre-configured scope."
+commands.deny = ["remove_browser_provider"]

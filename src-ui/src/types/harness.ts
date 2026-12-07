@@ -134,9 +134,17 @@ export type VoiceEngineKind = 'moonshine' | 'whisper_large' | 'api';
 export type MoonshineArchKind = 'tiny' | 'base';
 export type VoiceApiProvider = 'groq' | 'openai' | 'sarvam' | 'custom';
 
+export interface SecretMetadata {
+  ref_id: string;
+  configured: boolean;
+  masked_hint: string | null;
+  backend: string;
+}
+
 export interface ModelSettings {
   ollama_url: string;
   router_model: string;
+  github_pat_secret_ref?: string | null;
 }
 
 export interface CustomVoiceApiConfig {
@@ -145,7 +153,8 @@ export interface CustomVoiceApiConfig {
   provider: VoiceApiProvider;
   base_url: string;
   model: string;
-  api_key: string;
+  api_key?: string;
+  secret_ref?: string | null;
 }
 
 export interface VoiceSettings {
@@ -158,7 +167,8 @@ export interface VoiceSettings {
   api_provider: VoiceApiProvider;
   api_base_url: string;
   api_model: string;
-  api_key: string;
+  api_key?: string;
+  api_secret_ref?: string | null;
   custom_voice_apis: CustomVoiceApiConfig[];
   active_voice_api_id: string | null;
 }
@@ -187,7 +197,8 @@ export interface ApiProviderConfig {
   display_name: string;
   base_url: string;
   model: string;
-  api_key: string;
+  api_key?: string;
+  secret_ref?: string | null;
   system_prompt: string | null;
 }
 

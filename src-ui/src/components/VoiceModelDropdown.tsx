@@ -15,6 +15,7 @@ import { formatError, tauriApi } from '../lib/tauri';
 import type {
   AppSettings,
   CustomVoiceApiConfig,
+  SecretMetadata,
   VoiceApiProvider,
   VoiceModelCatalogItem,
   VoiceStatusInfo,
@@ -103,8 +104,35 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
   const [apiModel, setApiModel] = useState(VOICE_API_PRESETS.groq.model);
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
+  const [secretMetaByRef, setSecretMetaByRef] = useState<
+    Record<string, SecretMetadata>
+  >({});
 
   const savedApis = settings.voice.custom_voice_apis ?? [];
+
+  const loadSecretMetadata = async (apis: CustomVoiceApiConfig[]) => {
+    const refs = Array.from(
+      new Set(apis.map((a) => a.secret_ref ?? `voice:custom:${a.id}`))
+    );
+    if (refs.length === 0) return;
+    const entries = await Promise.all(
+      refs.map(async (refId) => {
+        try {
+          const meta = await tauriApi.getSecretMetadata(refId);
+          return [refId, meta] as const;
+        } catch {
+          return null;
+        }
+      })
+    );
+    setSecretMetaByRef((prev) => {
+      const next = { ...prev };
+      for (const entry of entries) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      return next;
+    });
+  };
 
   const loadCatalog = async () => {
     try {
@@ -117,11 +145,13 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
 
   useEffect(() => {
     void loadCatalog();
-  }, [settings.voice.engine, settings.voice.whisper_model_path]);
+    void loadSecretMetadata(savedApis);
+  }, [settings.voice.engine, settings.voice.whisper_model_path, savedApis]);
 
   useEffect(() => {
     if (open) {
       void loadCatalog();
+      void loadSecretMetadata(savedApis);
       setError(null);
     }
   }, [open]);
@@ -174,6 +204,7 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
     setSaving(true);
     setError(null);
     try {
+      const secretRef = api.secret_ref ?? `voice:custom:${api.id}`;
       const next: AppSettings = {
         ...settings,
         voice: {
@@ -183,7 +214,8 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
           api_provider: api.provider,
           api_base_url: api.base_url,
           api_model: api.model,
-          api_key: api.api_key,
+          api_key: '',
+          api_secret_ref: secretRef,
         },
       };
       await onSaveSettings(next);
@@ -200,11 +232,15 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
     setSaving(true);
     setError(null);
     try {
+      const targetApi = savedApis.find((a) => a.id === apiId);
+      const deletedRef = targetApi?.secret_ref ?? `voice:custom:${apiId}`;
       const remaining = savedApis.filter((a) => a.id !== apiId);
       const deletingActive =
         settings.voice.engine === 'api' &&
         settings.voice.active_voice_api_id === apiId;
       const fallbackApi = remaining[0] ?? null;
+
+      await tauriApi.deleteSecret(deletedRef).catch(() => {});
 
       const next: AppSettings = {
         ...settings,
@@ -218,13 +254,17 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
                 api_provider: fallbackApi.provider,
                 api_base_url: fallbackApi.base_url,
                 api_model: fallbackApi.model,
-                api_key: fallbackApi.api_key,
+                api_key: '',
+                api_secret_ref:
+                  fallbackApi.secret_ref ?? `voice:custom:${fallbackApi.id}`,
               }
             : {
                 ...settings.voice,
                 engine: 'moonshine',
                 custom_voice_apis: remaining,
                 active_voice_api_id: null,
+                api_key: '',
+                api_secret_ref: null,
               }
           : {
               ...settings.voice,
@@ -232,6 +272,7 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
             },
       };
       await onSaveSettings(next);
+      await loadSecretMetadata(remaining);
     } catch (err) {
       setError(formatError(err));
     } finally {
@@ -269,18 +310,22 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
       id = `${baseId}-${suffix++}`;
     }
 
+    const secretRef = `voice:custom:${id}`;
     const created: CustomVoiceApiConfig = {
       id,
       label: cleanLabel,
       provider: apiProvider,
       base_url: apiBaseUrl.trim(),
       model: apiModel.trim(),
-      api_key: apiKey.trim(),
+      api_key: '',
+      secret_ref: secretRef,
     };
 
     setSaving(true);
     setError(null);
     try {
+      const meta = await tauriApi.setSecret(secretRef, apiKey.trim());
+      setSecretMetaByRef((prev) => ({ ...prev, [secretRef]: meta }));
       const next: AppSettings = {
         ...settings,
         voice: {
@@ -291,7 +336,8 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
           api_provider: created.provider,
           api_base_url: created.base_url,
           api_model: created.model,
-          api_key: created.api_key,
+          api_key: '',
+          api_secret_ref: secretRef,
         },
       };
       await onSaveSettings(next);
@@ -497,6 +543,9 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
                     const isSelected =
                       settings.voice.engine === 'api' &&
                       settings.voice.active_voice_api_id === api.id;
+                    const secretRef =
+                      api.secret_ref ?? `voice:custom:${api.id}`;
+                    const meta = secretMetaByRef[secretRef];
                     return (
                       <div
                         key={api.id}
@@ -517,6 +566,9 @@ export const VoiceModelDropdown: React.FC<VoiceModelDropdownProps> = ({
                           </div>
                           <div className="text-[10px] font-mono text-[#9ca3af] truncate">
                             {api.model}
+                            {meta?.configured
+                              ? ` · ${meta.masked_hint ?? '••••'}`
+                              : ' · Key missing'}
                           </div>
                         </button>
                         <div className="flex items-center gap-1 shrink-0">

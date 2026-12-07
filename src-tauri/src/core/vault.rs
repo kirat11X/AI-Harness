@@ -1,3 +1,4 @@
+use crate::core::redactor::SecretRedactor;
 use crate::core::ExecutionTarget;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -424,6 +425,7 @@ pub struct SkillVault {
     pub root_dir: PathBuf,
     lock: RwLock<()>,
     transfer: Arc<dyn RemoteTransfer>,
+    redactor: RwLock<Arc<SecretRedactor>>,
 }
 
 impl fmt::Debug for SkillVault {
@@ -442,6 +444,19 @@ impl SkillVault {
 
     /// Creates or opens a Vault at `root_dir` using a custom [`RemoteTransfer`] implementation.
     pub fn with_transfer(root_dir: PathBuf, transfer: Arc<dyn RemoteTransfer>) -> Result<Self> {
+        Self::with_transfer_and_redactor(
+            root_dir,
+            transfer,
+            Arc::new(SecretRedactor::new_empty()),
+        )
+    }
+
+    /// Creates or opens a Vault at `root_dir` using a custom [`RemoteTransfer`] and [`SecretRedactor`].
+    pub fn with_transfer_and_redactor(
+        root_dir: PathBuf,
+        transfer: Arc<dyn RemoteTransfer>,
+        redactor: Arc<SecretRedactor>,
+    ) -> Result<Self> {
         fs::create_dir_all(root_dir.join("skills"))
             .with_context(|| format!("failed to create skills dir under {}", root_dir.display()))?;
         fs::create_dir_all(root_dir.join("designs"))
@@ -454,6 +469,7 @@ impl SkillVault {
             root_dir,
             lock: RwLock::new(()),
             transfer,
+            redactor: RwLock::new(redactor),
         };
 
         if !vault.index_path().exists() {
@@ -461,6 +477,20 @@ impl SkillVault {
         }
 
         Ok(vault)
+    }
+
+    /// Attaches a shared [`SecretRedactor`] used to scrub research markdown before persistence or SCP upload.
+    pub fn set_redactor(&self, redactor: Arc<SecretRedactor>) {
+        if let Ok(mut guard) = self.redactor.write() {
+            *guard = redactor;
+        }
+    }
+
+    fn current_redactor(&self) -> Arc<SecretRedactor> {
+        self.redactor
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(SecretRedactor::new_empty()))
     }
 
     /// Opens the Vault at the default `~/.harness/vault` location.
@@ -512,8 +542,9 @@ impl SkillVault {
             )
         })?;
 
+        let scrubbed_markdown = self.current_redactor().scrub_str(markdown);
         let dest_path = research_dir.join(format!("{sanitized_slug}.md"));
-        write_atomic(&dest_path, markdown.as_bytes())?;
+        write_atomic(&dest_path, scrubbed_markdown.as_bytes())?;
 
         if also_add_to_vault {
             self.upsert(
@@ -521,7 +552,7 @@ impl SkillVault {
                 &sanitized_slug,
                 vec!["research".to_string()],
                 format!("Deep research: {sanitized_slug}"),
-                markdown.to_string(),
+                scrubbed_markdown,
             )?;
         }
 
@@ -556,13 +587,14 @@ impl SkillVault {
                     return Err(anyhow!("invalid research slug: name cannot be empty"));
                 }
 
+                let scrubbed_markdown = self.current_redactor().scrub_str(markdown);
                 let (local_src, temp_file): (PathBuf, Option<PathBuf>) = if also_add_to_vault {
                     self.upsert(
                         VaultKind::Research,
                         &sanitized_slug,
                         vec!["research".to_string()],
                         format!("Deep research: {sanitized_slug}"),
-                        markdown.to_string(),
+                        scrubbed_markdown,
                     )?;
                     (
                         self.disk_path_for(VaultKind::Research, &sanitized_slug),
@@ -574,7 +606,7 @@ impl SkillVault {
                         sanitized_slug,
                         Uuid::new_v4()
                     ));
-                    fs::write(&tmp, markdown.as_bytes()).with_context(|| {
+                    fs::write(&tmp, scrubbed_markdown.as_bytes()).with_context(|| {
                         format!("failed to write temporary research file {}", tmp.display())
                     })?;
                     (tmp.clone(), Some(tmp))

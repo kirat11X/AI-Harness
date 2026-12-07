@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,10 +9,13 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::core::profile::{AccountProfile, RateLimitDetector};
+use crate::core::redactor::{SecretRedactor, StatefulChunkRedactor};
+use crate::core::secrets::SecretStore;
 use crate::core::{EventSink, ExecutionTarget, LimitReachedEvent, TabStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +194,10 @@ pub struct ApiProviderConfig {
     pub display_name: String,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub secret_ref: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
 }
@@ -297,18 +304,83 @@ struct ActivePtySession {
     master: Box<dyn MasterPty + Send>,
 }
 
+#[cfg(not(windows))]
+const ALLOWLISTED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "GIT_SSL_CAINFO",
+];
+
+#[cfg(windows)]
+const ALLOWLISTED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+];
+
+fn apply_allowlisted_env(cmd: &mut CommandBuilder, profile_env: Option<(&str, &OsStr)>) {
+    cmd.env_clear();
+    for key in ALLOWLISTED_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    if let Some((env_key, config_dir)) = profile_env {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            cmd.env(trimmed, config_dir);
+        }
+    }
+}
+
 pub struct CliPtyRunner {
     pub config: ProviderConfig,
     sessions: Arc<Mutex<HashMap<String, ActivePtySession>>>,
     detector: Arc<RateLimitDetector>,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl CliPtyRunner {
     pub fn new(config: ProviderConfig) -> Self {
+        Self::with_redactor(config, Arc::new(SecretRedactor::new_empty()))
+    }
+
+    pub fn with_redactor(config: ProviderConfig, redactor: Arc<SecretRedactor>) -> Self {
         Self {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             detector: Arc::new(RateLimitDetector::new()),
+            redactor,
         }
     }
 
@@ -395,11 +467,7 @@ impl AgentRunner for CliPtyRunner {
                 let mut cmd = CommandBuilder::new(executable);
                 cmd.args(&launch_args);
                 cmd.cwd(workdir.as_os_str());
-                cmd.env("TERM", "xterm-256color");
-                cmd.env("COLORTERM", "truecolor");
-                if !env_key.trim().is_empty() {
-                    cmd.env(env_key, task.profile.config_dir.as_os_str());
-                }
+                apply_allowlisted_env(&mut cmd, Some((env_key, task.profile.config_dir.as_os_str())));
                 cmd
             }
             ExecutionTarget::SshRemote {
@@ -427,6 +495,7 @@ impl AgentRunner for CliPtyRunner {
                     build_ssh_args(host, user, *port, key_path.as_deref(), &remote_cmd);
                 let mut cmd = CommandBuilder::new("ssh");
                 cmd.args(&ssh_args);
+                apply_allowlisted_env(&mut cmd, None);
                 cmd
             }
         };
@@ -473,6 +542,7 @@ impl AgentRunner for CliPtyRunner {
         events.emit_tab_status(&session_id, TabStatus::Running);
 
         let detector = Arc::clone(&self.detector);
+        let redactor = Arc::clone(&self.redactor);
         let provider_id = self.config.id.clone();
         let profile_id = task.profile.id.clone();
         let session_id_reader = session_id.clone();
@@ -484,13 +554,17 @@ impl AgentRunner for CliPtyRunner {
             let mut dsr_tail: Vec<u8> = Vec::with_capacity(4);
             let mut line_buf: Vec<u8> = Vec::new();
             let mut limit_emitted = false;
+            let mut chunk_redactor = StatefulChunkRedactor::new(redactor);
 
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let chunk = &buf[..n];
-                        events_reader.emit_pty_output(&session_id_reader, chunk);
+                        let redacted = chunk_redactor.push_chunk(chunk);
+                        if !redacted.is_empty() {
+                            events_reader.emit_pty_output(&session_id_reader, &redacted);
+                        }
 
                         // Respond to terminal Cursor Position Request (ESC [ 6 n) so Windows
                         // ConPTY does not stall flushing output before xterm.js mounts.
@@ -506,8 +580,9 @@ impl AgentRunner for CliPtyRunner {
                         dsr_tail.clear();
                         dsr_tail.extend_from_slice(&dsr_window[tail_start..]);
 
-                        // Accumulate across reads so rate-limit messages split across chunks match.
-                        line_buf.extend_from_slice(chunk);
+                        // Accumulate redacted bytes across reads so rate-limit messages
+                        // split across chunks match without ever leaking raw secrets.
+                        line_buf.extend_from_slice(&redacted);
 
                         if !limit_emitted {
                             if let Some(matched_line) = detector.scan_chunk(&line_buf) {
@@ -537,6 +612,11 @@ impl AgentRunner for CliPtyRunner {
                         }
                     }
                 }
+            }
+
+            let tail = chunk_redactor.flush();
+            if !tail.is_empty() {
+                events_reader.emit_pty_output(&session_id_reader, &tail);
             }
 
             events_reader.emit_tab_status(&session_id_reader, TabStatus::Exited);
@@ -872,16 +952,54 @@ pub struct ApiAgentRunner {
     client: reqwest::Client,
     sessions: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<ApiSessionState>>>>>,
     detector: Arc<RateLimitDetector>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl ApiAgentRunner {
     pub fn new(config: ApiProviderConfig) -> Self {
+        Self::with_security(config, None, Arc::new(SecretRedactor::new_empty()))
+    }
+
+    pub fn with_security(
+        config: ApiProviderConfig,
+        secret_store: Option<Arc<dyn SecretStore>>,
+        redactor: Arc<SecretRedactor>,
+    ) -> Self {
         let client = crate::core::build_http_client(Duration::from_secs(300));
         Self {
             config,
             client,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             detector: Arc::new(RateLimitDetector::new()),
+            secret_store,
+            redactor,
+        }
+    }
+
+    fn resolve_bearer_token(
+        config: &ApiProviderConfig,
+        secret_store: Option<&Arc<dyn SecretStore>>,
+    ) -> Option<SecretString> {
+        if let Some(ref_id) = config
+            .secret_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(store) = secret_store {
+                if let Ok(Some(sec)) = store.get_secret(ref_id) {
+                    if !sec.expose_secret().trim().is_empty() {
+                        return Some(sec);
+                    }
+                }
+            }
+        }
+        let inline = config.api_key.trim();
+        if inline.is_empty() {
+            None
+        } else {
+            Some(SecretString::from(inline.to_string()))
         }
     }
 
@@ -923,6 +1041,8 @@ impl ApiAgentRunner {
         let client = self.client.clone();
         let config = self.config.clone();
         let detector = Arc::clone(&self.detector);
+        let secret_store = self.secret_store.clone();
+        let redactor = Arc::clone(&self.redactor);
 
         tokio::spawn(async move {
             let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
@@ -937,14 +1057,15 @@ impl ApiAgentRunner {
                 .header(CONTENT_TYPE, "application/json")
                 .json(&body);
 
-            if !config.api_key.trim().is_empty() {
-                req = req.header(AUTHORIZATION, format!("Bearer {}", config.api_key.trim()));
+            if let Some(token) = Self::resolve_bearer_token(&config, secret_store.as_ref()) {
+                req = req.header(AUTHORIZATION, format!("Bearer {}", token.expose_secret().trim()));
             }
 
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(err) => {
-                    let msg = format!("\r\n\x1b[1;31m[API Request Error] {err}\x1b[0m\r\n");
+                    let scrubbed_err = redactor.scrub_str(&err.to_string());
+                    let msg = format!("\r\n\x1b[1;31m[API Request Error] {scrubbed_err}\x1b[0m\r\n");
                     events.emit_pty_output(&session_id, msg.as_bytes());
                     emit_api_followup_prompt(&session_id, &events);
                     return;
@@ -961,10 +1082,11 @@ impl ApiAgentRunner {
 
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 let err_body = resp.text().await.unwrap_or_default();
-                let matched_line = if err_body.trim().is_empty() {
+                let scrubbed_body = redactor.scrub_str(&err_body);
+                let matched_line = if scrubbed_body.trim().is_empty() {
                     "HTTP 429 Too Many Requests".to_string()
                 } else {
-                    format!("HTTP 429: {}", err_body.lines().next().unwrap_or("").trim())
+                    format!("HTTP 429: {}", scrubbed_body.lines().next().unwrap_or("").trim())
                 };
                 emit_api_rate_limit(
                     &session_id,
@@ -978,14 +1100,15 @@ impl ApiAgentRunner {
 
             if !status.is_success() {
                 let err_body = resp.text().await.unwrap_or_default();
-                if let Some(matched) = detector.scan_chunk(err_body.as_bytes()) {
+                let scrubbed_body = redactor.scrub_str(&err_body);
+                if let Some(matched) = detector.scan_chunk(scrubbed_body.as_bytes()) {
                     emit_api_rate_limit(&session_id, &config.id, &profile_id, matched, &events);
                     return;
                 }
                 let msg = format!(
                     "\r\n\x1b[1;31m[API Error {}]\x1b[0m {}\r\n",
                     status.as_u16(),
-                    err_body.trim()
+                    scrubbed_body.trim()
                 );
                 events.emit_pty_output(&session_id, msg.as_bytes());
                 emit_api_followup_prompt(&session_id, &events);
@@ -999,7 +1122,8 @@ impl ApiAgentRunner {
                 match resp.text().await {
                     Ok(raw) => {
                         if let Some(err_msg) = extract_json_error(&raw) {
-                            if let Some(matched) = detector.scan_chunk(err_msg.as_bytes()) {
+                            let scrubbed_err = redactor.scrub_str(&err_msg);
+                            if let Some(matched) = detector.scan_chunk(scrubbed_err.as_bytes()) {
                                 emit_api_rate_limit(
                                     &session_id,
                                     &config.id,
@@ -1009,19 +1133,21 @@ impl ApiAgentRunner {
                                 );
                                 return;
                             }
-                            let msg = format!("\r\n\x1b[1;31m[API Error]\x1b[0m {err_msg}\r\n");
+                            let msg = format!("\r\n\x1b[1;31m[API Error]\x1b[0m {scrubbed_err}\r\n");
                             events.emit_pty_output(&session_id, msg.as_bytes());
                             emit_api_followup_prompt(&session_id, &events);
                             return;
                         }
                         if let Some(content) = extract_non_streaming_content(&raw) {
-                            assistant_reply.push_str(&content);
-                            let term_bytes = normalize_crlf(&content, &mut prev_was_cr);
+                            let scrubbed_content = redactor.scrub_str(&content);
+                            assistant_reply.push_str(&scrubbed_content);
+                            let term_bytes = normalize_crlf(&scrubbed_content, &mut prev_was_cr);
                             events.emit_pty_output(&session_id, term_bytes.as_bytes());
                         }
                     }
                     Err(err) => {
-                        let msg = format!("\r\n\x1b[1;31m[API Read Error] {err}\x1b[0m\r\n");
+                        let scrubbed_err = redactor.scrub_str(&err.to_string());
+                        let msg = format!("\r\n\x1b[1;31m[API Read Error] {scrubbed_err}\x1b[0m\r\n");
                         events.emit_pty_output(&session_id, msg.as_bytes());
                         emit_api_followup_prompt(&session_id, &events);
                         return;
@@ -1033,6 +1159,7 @@ impl ApiAgentRunner {
                 let mut saw_sse = false;
                 let mut done = false;
                 let mut resp = resp;
+                let mut sse_redactor = StatefulChunkRedactor::new(Arc::clone(&redactor));
 
                 while !done {
                     match resp.chunk().await {
@@ -1058,8 +1185,9 @@ impl ApiAgentRunner {
                                             .get("error")
                                             .map(|e| e.to_string())
                                         {
+                                            let scrubbed_err = redactor.scrub_str(&err_str);
                                             if let Some(matched) =
-                                                detector.scan_chunk(err_str.as_bytes())
+                                                detector.scan_chunk(scrubbed_err.as_bytes())
                                             {
                                                 emit_api_rate_limit(
                                                     &session_id,
@@ -1076,10 +1204,13 @@ impl ApiAgentRunner {
                                                 assistant_reply.push_str(&delta);
                                                 let term =
                                                     normalize_crlf(&delta, &mut prev_was_cr);
-                                                events.emit_pty_output(
-                                                    &session_id,
-                                                    term.as_bytes(),
-                                                );
+                                                let scrubbed = sse_redactor.push_chunk(term.as_bytes());
+                                                if !scrubbed.is_empty() {
+                                                    events.emit_pty_output(
+                                                        &session_id,
+                                                        &scrubbed,
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -1088,8 +1219,13 @@ impl ApiAgentRunner {
                         }
                         Ok(None) => break,
                         Err(err) => {
+                            let tail = sse_redactor.flush();
+                            if !tail.is_empty() {
+                                events.emit_pty_output(&session_id, &tail);
+                            }
+                            let scrubbed_err = redactor.scrub_str(&err.to_string());
                             let msg =
-                                format!("\r\n\x1b[1;31m[API Stream Error] {err}\x1b[0m\r\n");
+                                format!("\r\n\x1b[1;31m[API Stream Error] {scrubbed_err}\x1b[0m\r\n");
                             events.emit_pty_output(&session_id, msg.as_bytes());
                             emit_api_followup_prompt(&session_id, &events);
                             return;
@@ -1110,7 +1246,10 @@ impl ApiAgentRunner {
                                     if !delta.is_empty() {
                                         assistant_reply.push_str(&delta);
                                         let term = normalize_crlf(&delta, &mut prev_was_cr);
-                                        events.emit_pty_output(&session_id, term.as_bytes());
+                                        let scrubbed = sse_redactor.push_chunk(term.as_bytes());
+                                        if !scrubbed.is_empty() {
+                                            events.emit_pty_output(&session_id, &scrubbed);
+                                        }
                                     }
                                 }
                             }
@@ -1118,11 +1257,17 @@ impl ApiAgentRunner {
                     }
                 }
 
+                let sse_tail = sse_redactor.flush();
+                if !sse_tail.is_empty() {
+                    events.emit_pty_output(&session_id, &sse_tail);
+                }
+
                 // Non-streaming JSON fallback when server omitted `application/json`.
                 if !saw_sse && !raw_buf.is_empty() {
                     let raw = String::from_utf8_lossy(&raw_buf);
                     if let Some(err_msg) = extract_json_error(&raw) {
-                        if let Some(matched) = detector.scan_chunk(err_msg.as_bytes()) {
+                        let scrubbed_err = redactor.scrub_str(&err_msg);
+                        if let Some(matched) = detector.scan_chunk(scrubbed_err.as_bytes()) {
                             emit_api_rate_limit(
                                 &session_id,
                                 &config.id,
@@ -1132,24 +1277,26 @@ impl ApiAgentRunner {
                             );
                             return;
                         }
-                        let msg = format!("\r\n\x1b[1;31m[API Error]\x1b[0m {err_msg}\r\n");
+                        let msg = format!("\r\n\x1b[1;31m[API Error]\x1b[0m {scrubbed_err}\r\n");
                         events.emit_pty_output(&session_id, msg.as_bytes());
                         emit_api_followup_prompt(&session_id, &events);
                         return;
                     }
                     if let Some(content) = extract_non_streaming_content(&raw) {
-                        assistant_reply.push_str(&content);
-                        let term = normalize_crlf(&content, &mut prev_was_cr);
+                        let scrubbed_content = redactor.scrub_str(&content);
+                        assistant_reply.push_str(&scrubbed_content);
+                        let term = normalize_crlf(&scrubbed_content, &mut prev_was_cr);
                         events.emit_pty_output(&session_id, term.as_bytes());
                     }
                 }
             }
 
             if !assistant_reply.is_empty() {
+                let scrubbed_history = redactor.scrub_str(&assistant_reply);
                 let mut guard = session.lock().await;
                 guard.history.push(json!({
                     "role": "assistant",
-                    "content": assistant_reply,
+                    "content": scrubbed_history,
                 }));
             }
 
@@ -1718,6 +1865,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             model: "test/model-1".to_string(),
             api_key: "sk-test-key".to_string(),
+            secret_ref: None,
             system_prompt: Some("You are helpful.".to_string()),
         });
 
@@ -2084,6 +2232,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             model: "test/model".to_string(),
             api_key: "sk-test".to_string(),
+            secret_ref: None,
             system_prompt: None,
         });
         let sink = Arc::new(RecordingEventSink::default());
@@ -2134,6 +2283,194 @@ mod tests {
         assert!(second_req.contains("Turn 2 follow-up"));
 
         runner.kill("tab-api-followup").await.unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_pty_runner_allowlisted_env_strips_openai_api_key_and_redacts_pty_output() {
+        let dir = tempdir().unwrap();
+        let profile_dir = dir.path().join("sec-profile");
+        let leaked_env_secret = format!("sk-proj-{}", "EnvSecretValueShouldNeverLeak1234");
+        std::env::set_var("OPENAI_API_KEY", &leaked_env_secret);
+
+        let redactor = Arc::new(SecretRedactor::new_empty());
+
+        #[cfg(windows)]
+        let (binary, default_args) = (
+            "cmd.exe".to_string(),
+            vec![
+                "/C".to_string(),
+                "if defined OPENAI_API_KEY (echo ENV=SET) else (echo ENV=UNSET) & echo sk-proj-OutputSecretValue998877665544".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (binary, default_args) = (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "printf 'ENV=%s\\n' \"${OPENAI_API_KEY:-UNSET}\"; printf 'OUT=sk-proj-'; sleep 0.05; printf 'OutputSecretValue998877665544\\n'".to_string(),
+            ],
+        );
+
+        let runner = CliPtyRunner::with_redactor(
+            ProviderConfig {
+                id: "sec-cli".to_string(),
+                display_name: "Security Test CLI".to_string(),
+                binary,
+                default_args,
+                env_config_key: "SEC_CLI_HOME".to_string(),
+                prompt_delivery: InitialPromptDelivery::PtyStdin,
+                prompt_flag: None,
+            },
+            redactor,
+        );
+
+        let task = TaskPayload {
+            tab_id: "tab-cli-sec".to_string(),
+            prompt: String::new(),
+            target: ExecutionTarget::local(dir.path()),
+            profile: make_profile("sec-cli", "SEC_CLI_HOME", profile_dir.clone()),
+            injected_skills: Vec::new(),
+        };
+
+        let sink = Arc::new(RecordingEventSink::default());
+        runner.spawn(task, sink.clone()).await.unwrap();
+
+        for _ in 0..200 {
+            let has_exited = sink
+                .statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, s)| *s == TabStatus::Exited);
+            if has_exited {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let collected_bytes: Vec<u8> = sink
+            .pty_output
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, bytes)| bytes.iter().copied())
+            .collect();
+        let output_text = String::from_utf8_lossy(&collected_bytes);
+
+        assert!(
+            output_text.contains("ENV=UNSET"),
+            "expected OPENAI_API_KEY to be stripped from child PTY env, got: {output_text:?}"
+        );
+        assert!(
+            !output_text.contains("OutputSecretValue998877665544"),
+            "split PTY secret was not redacted: {output_text:?}"
+        );
+        assert!(
+            output_text.contains("[REDACTED:OPENAI:5544]"),
+            "expected redacted placeholder in PTY output, got: {output_text:?}"
+        );
+
+        runner.kill("tab-cli-sec").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_agent_runner_resolves_bearer_token_from_secret_store_and_scrubs_errors() {
+        use crate::core::secrets::MemorySecretStore;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let secret_store = Arc::new(MemorySecretStore::new());
+        let token = format!("sk-or-v1-{}", "0123456789abcdef0123456789abcdef");
+        secret_store
+            .set_secret("api:vaulted", &SecretString::from(token.clone()))
+            .unwrap();
+        let redactor = Arc::new(SecretRedactor::from_secret_store(secret_store.as_ref()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_auth = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_auth);
+
+        let token_in_err = token.clone();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            *captured_clone.lock().unwrap() = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+
+            let err_body = format!("{{\"error\":\"rejected token {token_in_err}\"}}");
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempdir().unwrap();
+        let runner = ApiAgentRunner::with_security(
+            ApiProviderConfig {
+                id: "vaulted".to_string(),
+                display_name: "Vaulted API".to_string(),
+                base_url: format!("http://{addr}/v1"),
+                model: "test/model".to_string(),
+                api_key: String::new(),
+                secret_ref: Some("api:vaulted".to_string()),
+                system_prompt: None,
+            },
+            Some(secret_store),
+            redactor,
+        );
+
+        let sink = Arc::new(RecordingEventSink::default());
+        let task = TaskPayload {
+            tab_id: "tab-api-vaulted".to_string(),
+            prompt: "ping".to_string(),
+            target: ExecutionTarget::local(dir.path()),
+            profile: make_profile("vaulted", "", dir.path().join("p")),
+            injected_skills: Vec::new(),
+        };
+        runner.spawn(task, sink.clone()).await.unwrap();
+
+        for _ in 0..200 {
+            let waiting = sink
+                .statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, s)| *s == TabStatus::WaitingInput);
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let raw_req = captured_auth.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            raw_req.contains(&format!("authorization: bearer {}", token.to_ascii_lowercase())),
+            "expected resolved bearer token in outgoing HTTP header"
+        );
+
+        let out_bytes: Vec<u8> = sink
+            .pty_output
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, b)| b.iter().copied())
+            .collect();
+        let out_str = String::from_utf8_lossy(&out_bytes);
+        assert!(
+            !out_str.contains(&token),
+            "API error output leaked raw token: {out_str:?}"
+        );
+        assert!(
+            out_str.contains("[REDACTED:SECRET:cdef]"),
+            "expected redacted secret in error output, got: {out_str:?}"
+        );
+
+        runner.kill("tab-api-vaulted").await.unwrap();
         server_task.await.unwrap();
     }
 }

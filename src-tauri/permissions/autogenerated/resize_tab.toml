@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resize-tab"
+description = "Enables the resize_tab command without any pre-configured scope."
+commands.allow = ["resize_tab"]
+
+[[permission]]
+identifier = "deny-resize-tab"
+description = "Denies the resize_tab command without any pre-configured scope."
+commands.deny = ["resize_tab"]

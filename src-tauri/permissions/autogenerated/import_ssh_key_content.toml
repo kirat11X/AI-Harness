@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-ssh-key-content"
+description = "Enables the import_ssh_key_content command without any pre-configured scope."
+commands.allow = ["import_ssh_key_content"]
+
+[[permission]]
+identifier = "deny-import-ssh-key-content"
+description = "Denies the import_ssh_key_content command without any pre-configured scope."
+commands.deny = ["import_ssh_key_content"]

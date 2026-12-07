@@ -1,6 +1,8 @@
 pub mod profile;
+pub mod redactor;
 pub mod router;
 pub mod runner;
+pub mod secrets;
 pub mod vault;
 pub mod voice;
 

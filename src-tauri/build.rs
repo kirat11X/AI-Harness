@@ -9,7 +9,62 @@ fn main() {
     #[cfg(target_os = "windows")]
     stage_windows_moonshine_ort();
 
-    tauri_build::build();
+    let attrs = tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "pick_local_folder",
+            "get_default_workdir",
+            "kill_all_tabs",
+            "force_shutdown",
+            "list_stored_ssh_keys",
+            "import_ssh_key_content",
+            "pick_and_import_ssh_key",
+            "delete_stored_ssh_key",
+            "discover_browser_accounts",
+            "import_shared_browser_account",
+            "open_shared_google_login",
+            "list_providers",
+            "list_tabs",
+            "preview_route",
+            "route_and_spawn",
+            "send_prompt_to_tab",
+            "write_tab_input",
+            "resize_tab",
+            "kill_tab",
+            "list_profiles",
+            "create_profile",
+            "mark_profile_ready",
+            "switch_tab_account",
+            "save_research_to_vault",
+            "vault_list",
+            "vault_get",
+            "vault_upsert",
+            "vault_delete",
+            "vault_import_github_repos",
+            "vault_list_github_sources",
+            "vault_sync_github_sources",
+            "vault_remove_github_source",
+            "list_voice_models",
+            "download_voice_model",
+            "voice_status",
+            "voice_start",
+            "voice_stop_and_transcribe",
+            "voice_stop_and_route",
+            "get_settings",
+            "save_settings",
+            "set_secret",
+            "delete_secret",
+            "get_secret_metadata",
+            "list_ollama_models",
+            "test_ssh_host",
+            "register_cli_provider",
+            "register_api_provider",
+            "remove_api_provider",
+            "register_browser_provider",
+            "remove_browser_provider",
+            "open_browser_login",
+        ]),
+    );
+    tauri_build::try_build(attrs).expect("failed to run tauri-build");
 }
 
 /// On Windows, `moonshine-sys` links dynamically against `onnxruntime.dll`

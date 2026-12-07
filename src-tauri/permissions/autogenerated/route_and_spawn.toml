@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-route-and-spawn"
+description = "Enables the route_and_spawn command without any pre-configured scope."
+commands.allow = ["route_and_spawn"]
+
+[[permission]]
+identifier = "deny-route-and-spawn"
+description = "Denies the route_and_spawn command without any pre-configured scope."
+commands.deny = ["route_and_spawn"]

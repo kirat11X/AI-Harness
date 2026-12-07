@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-kill-tab"
+description = "Enables the kill_tab command without any pre-configured scope."
+commands.allow = ["kill_tab"]
+
+[[permission]]
+identifier = "deny-kill-tab"
+description = "Denies the kill_tab command without any pre-configured scope."
+commands.deny = ["kill_tab"]

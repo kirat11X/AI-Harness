@@ -1,12 +1,15 @@
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::core::runner::{ApiProviderConfig, BrowserProviderConfig, ProviderConfig};
+use crate::core::secrets::SecretStore;
 use crate::core::{harness_home_dir, ExecutionTarget};
 
 /// Active speech-to-text transcription backend.
@@ -45,6 +48,8 @@ pub enum VoiceApiProvider {
 pub struct ModelSettings {
     pub ollama_url: String,
     pub router_model: String,
+    #[serde(default)]
+    pub github_pat_secret_ref: Option<String>,
 }
 
 impl Default for ModelSettings {
@@ -52,6 +57,7 @@ impl Default for ModelSettings {
         Self {
             ollama_url: "http://127.0.0.1:11434".to_string(),
             router_model: "qwen2.5:3b".to_string(),
+            github_pat_secret_ref: None,
         }
     }
 }
@@ -65,7 +71,10 @@ pub struct CustomVoiceApiConfig {
     pub provider: VoiceApiProvider,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub secret_ref: Option<String>,
 }
 
 /// Voice capture, hotkey, and transcription backend settings.
@@ -81,7 +90,10 @@ pub struct VoiceSettings {
     pub api_provider: VoiceApiProvider,
     pub api_base_url: String,
     pub api_model: String,
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub api_secret_ref: Option<String>,
     #[serde(default)]
     pub custom_voice_apis: Vec<CustomVoiceApiConfig>,
     #[serde(default)]
@@ -107,6 +119,26 @@ impl VoiceSettings {
             self.api_key.as_str(),
         )
     }
+
+    /// Resolves the active Cloud Voice API `(base_url, model, secret_ref, inline_api_key)`.
+    pub fn resolved_api_target(&self) -> (&str, &str, Option<&str>, &str) {
+        if let Some(active_id) = self.active_voice_api_id.as_deref() {
+            if let Some(found) = self.custom_voice_apis.iter().find(|a| a.id == active_id) {
+                return (
+                    found.base_url.as_str(),
+                    found.model.as_str(),
+                    found.secret_ref.as_deref(),
+                    found.api_key.as_str(),
+                );
+            }
+        }
+        (
+            self.api_base_url.as_str(),
+            self.api_model.as_str(),
+            self.api_secret_ref.as_deref(),
+            self.api_key.as_str(),
+        )
+    }
 }
 
 impl Default for VoiceSettings {
@@ -123,6 +155,7 @@ impl Default for VoiceSettings {
             api_base_url: "https://api.groq.com/openai/v1".to_string(),
             api_model: "whisper-large-v3-turbo".to_string(),
             api_key: String::new(),
+            api_secret_ref: None,
             custom_voice_apis: Vec::new(),
             active_voice_api_id: None,
         }
@@ -191,6 +224,110 @@ impl AppSettings {
     }
 }
 
+/// Rejects any non-empty plaintext secret fields in a serialized `settings.json` value.
+pub fn reject_inline_secrets(val: &serde_json::Value) -> Result<()> {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                let lower = key.to_ascii_lowercase();
+                let is_allowed_metadata = matches!(
+                    lower.as_str(),
+                    "secret_ref"
+                        | "api_secret_ref"
+                        | "github_pat_secret_ref"
+                        | "token_limit"
+                        | "max_tokens"
+                ) || lower.ends_with("_secret_ref");
+
+                let looks_like_secret = lower.contains("api_key")
+                    || lower.contains("token")
+                    || lower.contains("secret")
+                    || lower.contains("password");
+
+                if looks_like_secret && !is_allowed_metadata {
+                    if let serde_json::Value::String(s) = child {
+                        if !s.is_empty() {
+                            return Err(anyhow!(
+                                "Refusing to persist inline plaintext secret in settings.json at key '{key}'"
+                            ));
+                        }
+                    }
+                }
+                reject_inline_secrets(child)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                reject_inline_secrets(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn scrub_settings_inner(settings: &mut AppSettings, secret_store: &dyn SecretStore) -> Result<bool> {
+    let mut changed = false;
+
+    for provider in &mut settings.custom_api_providers {
+        let bare_id = provider
+            .id
+            .trim()
+            .strip_prefix("api:")
+            .unwrap_or(provider.id.trim())
+            .to_string();
+        if !provider.api_key.trim().is_empty() {
+            let ref_id = format!("api:{bare_id}");
+            let secret = SecretString::from(provider.api_key.trim().to_string());
+            secret_store.set_secret(&ref_id, &secret)?;
+            provider.secret_ref = Some(ref_id);
+            provider.api_key.zeroize();
+            changed = true;
+        } else if !provider.api_key.is_empty() {
+            provider.api_key.zeroize();
+            changed = true;
+        }
+    }
+
+    if !settings.voice.api_key.trim().is_empty() {
+        let ref_id = "voice:default".to_string();
+        let secret = SecretString::from(settings.voice.api_key.trim().to_string());
+        secret_store.set_secret(&ref_id, &secret)?;
+        settings.voice.api_secret_ref = Some(ref_id);
+        settings.voice.api_key.zeroize();
+        changed = true;
+    } else if !settings.voice.api_key.is_empty() {
+        settings.voice.api_key.zeroize();
+        changed = true;
+    }
+
+    for item in &mut settings.voice.custom_voice_apis {
+        if !item.api_key.trim().is_empty() {
+            let ref_id = format!("voice:custom:{}", item.id.trim());
+            let secret = SecretString::from(item.api_key.trim().to_string());
+            secret_store.set_secret(&ref_id, &secret)?;
+            item.secret_ref = Some(ref_id);
+            item.api_key.zeroize();
+            changed = true;
+        } else if !item.api_key.is_empty() {
+            item.api_key.zeroize();
+            changed = true;
+        }
+    }
+
+    Ok(changed)
+}
+
+/// Vaults any inline plaintext keys in `settings` into `secret_store`, assigns their
+/// `secret_ref`s, and clears the plaintext fields before `SettingsStore::save`.
+pub fn scrub_settings_for_storage(
+    settings: &mut AppSettings,
+    secret_store: &dyn SecretStore,
+) -> Result<()> {
+    let _ = scrub_settings_inner(settings, secret_store)?;
+    Ok(())
+}
+
 /// Atomic file-backed persistence store for `AppSettings`.
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
@@ -212,6 +349,11 @@ impl SettingsStore {
     /// Opens the `SettingsStore` at the default harness home directory (`~/.harness`).
     pub fn default_location() -> Result<Self> {
         Self::new(harness_home_dir())
+    }
+
+    /// Returns the root directory containing `settings.json`.
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
     }
 
     /// Returns the full path to `settings.json`.
@@ -237,8 +379,23 @@ impl SettingsStore {
             .with_context(|| format!("Failed to parse settings file '{}'", path.display()))
     }
 
+    /// Migrates any legacy inline plaintext keys in `settings.json` into `secret_store`,
+    /// replaces them with `secret_ref`s, and atomically re-saves `settings.json`.
+    pub fn migrate_legacy_secrets(&self, secret_store: &dyn SecretStore) -> Result<AppSettings> {
+        let mut settings = self.load()?;
+        if scrub_settings_inner(&mut settings, secret_store)? {
+            self.save(&settings)?;
+        }
+        Ok(settings)
+    }
+
     /// Atomically persists `settings` to `settings.json` via a temporary file and rename.
+    /// Rejects any non-empty inline plaintext secrets before writing to disk.
     pub fn save(&self, settings: &AppSettings) -> Result<()> {
+        let value = serde_json::to_value(settings)
+            .context("Failed to serialize application settings")?;
+        reject_inline_secrets(&value)?;
+
         fs::create_dir_all(&self.root_dir).with_context(|| {
             format!(
                 "Failed to create settings root directory '{}'",
@@ -246,8 +403,8 @@ impl SettingsStore {
             )
         })?;
 
-        let serialized = serde_json::to_string_pretty(settings)
-            .context("Failed to serialize application settings")?;
+        let serialized = serde_json::to_string_pretty(&value)
+            .context("Failed to format application settings JSON")?;
 
         let target = self.path();
         let tmp_path = self
@@ -288,6 +445,8 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::secrets::MemorySecretStore;
+    use secrecy::ExposeSecret;
     use tempfile::TempDir;
 
     #[test]
@@ -303,6 +462,7 @@ mod tests {
         assert_eq!(defaults.voice.api_provider, VoiceApiProvider::Groq);
         assert_eq!(defaults.models.router_model, "qwen2.5:3b");
         assert_eq!(defaults.models.ollama_url, "http://127.0.0.1:11434");
+        assert_eq!(defaults.models.github_pat_secret_ref, None);
         assert!(defaults.ssh_hosts.is_empty());
         assert!(defaults.custom_providers.is_empty());
         assert!(defaults.custom_api_providers.is_empty());
@@ -312,6 +472,7 @@ mod tests {
             models: ModelSettings {
                 ollama_url: "http://192.168.1.50:11434".to_string(),
                 router_model: "qwen2.5:14b".to_string(),
+                github_pat_secret_ref: Some("github:pat".to_string()),
             },
             voice: VoiceSettings {
                 engine: VoiceEngineKind::Api,
@@ -323,14 +484,16 @@ mod tests {
                 api_provider: VoiceApiProvider::Openai,
                 api_base_url: "https://api.openai.com/v1".to_string(),
                 api_model: "whisper-1".to_string(),
-                api_key: "sk-test-secret-key".to_string(),
+                api_key: String::new(),
+                api_secret_ref: Some("voice:default".to_string()),
                 custom_voice_apis: vec![CustomVoiceApiConfig {
                     id: "sarvam-hindi".to_string(),
                     label: "Sarvam Hindi".to_string(),
                     provider: VoiceApiProvider::Sarvam,
                     base_url: "https://api.sarvam.ai/speech-to-text".to_string(),
                     model: "saaras:v3".to_string(),
-                    api_key: "sarvam-test-key".to_string(),
+                    api_key: String::new(),
+                    secret_ref: Some("voice:custom:sarvam-hindi".to_string()),
                 }],
                 active_voice_api_id: Some("sarvam-hindi".to_string()),
             },
@@ -358,7 +521,8 @@ mod tests {
                 display_name: "OpenRouter API".to_string(),
                 base_url: "https://openrouter.ai/api/v1".to_string(),
                 model: "anthropic/claude-sonnet-4".to_string(),
-                api_key: "sk-or-test".to_string(),
+                api_key: String::new(),
+                secret_ref: Some("api:openrouter".to_string()),
                 system_prompt: Some("Be concise.".to_string()),
             }],
             custom_browser_providers: vec![BrowserProviderConfig {
@@ -383,6 +547,165 @@ mod tests {
             Some(&custom.ssh_hosts[0])
         );
         assert_eq!(reloaded.find_ssh_host("missing"), None);
+    }
+
+    #[test]
+    fn reject_inline_secrets_blocks_plaintext_keys_and_allows_secret_refs() {
+        let allowed = serde_json::json!({
+            "models": {
+                "github_pat_secret_ref": "github:pat",
+                "max_tokens": "4096",
+                "token_limit": "8192"
+            },
+            "voice": {
+                "api_key": "",
+                "api_secret_ref": "voice:default",
+                "custom_voice_apis": [
+                    { "id": "groq", "api_key": "", "secret_ref": "voice:custom:groq" }
+                ]
+            }
+        });
+        reject_inline_secrets(&allowed).expect("metadata refs and empty keys must be allowed");
+
+        let bad_api_key = serde_json::json!({
+            "custom_api_providers": [
+                { "id": "openai", "api_key": "sk-proj-plaintext" }
+            ]
+        });
+        let err = reject_inline_secrets(&bad_api_key).unwrap_err();
+        assert!(err.to_string().contains("api_key"));
+
+        let bad_token = serde_json::json!({
+            "nested": [{ "auth_token": "ghp_plaintext123" }]
+        });
+        let err = reject_inline_secrets(&bad_token).unwrap_err();
+        assert!(err.to_string().contains("auth_token"));
+
+        let bad_password = serde_json::json!({ "ssh_password": "hunter2" });
+        assert!(reject_inline_secrets(&bad_password).is_err());
+    }
+
+    #[test]
+    fn settings_store_save_rejects_inline_plaintext_secret_and_migrates_legacy_file() {
+        let temp = TempDir::new().expect("create temp dir");
+        let store = SettingsStore::new(temp.path().to_path_buf()).expect("create store");
+
+        let mut plaintext_settings = AppSettings::default();
+        plaintext_settings.voice.api_key = "gsk_legacy_voice_key_123456".to_string();
+        plaintext_settings.voice.custom_voice_apis.push(CustomVoiceApiConfig {
+            id: "sarvam".to_string(),
+            label: "Sarvam".to_string(),
+            provider: VoiceApiProvider::Sarvam,
+            base_url: "https://api.sarvam.ai/speech-to-text".to_string(),
+            model: "saaras:v3".to_string(),
+            api_key: "sarvam_legacy_key_7890".to_string(),
+            secret_ref: None,
+        });
+        plaintext_settings.custom_api_providers.push(ApiProviderConfig {
+            id: "api:openrouter".to_string(),
+            display_name: "OpenRouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            model: "anthropic/claude-sonnet-4".to_string(),
+            api_key: "sk-or-v1-legacy-openrouter".to_string(),
+            secret_ref: None,
+            system_prompt: None,
+        });
+
+        // Direct save must refuse plaintext secrets.
+        let save_err = store.save(&plaintext_settings).unwrap_err();
+        assert!(save_err.to_string().contains("Refusing to persist"));
+        assert!(!store.path().exists());
+
+        // Simulate legacy settings.json already on disk with plaintext keys.
+        let legacy_json = serde_json::to_string_pretty(&plaintext_settings).unwrap();
+        fs::write(store.path(), &legacy_json).unwrap();
+
+        let secret_store = MemorySecretStore::new();
+        let migrated = store
+            .migrate_legacy_secrets(&secret_store)
+            .expect("migrate legacy secrets");
+
+        assert_eq!(migrated.voice.api_key, "");
+        assert_eq!(
+            migrated.voice.api_secret_ref.as_deref(),
+            Some("voice:default")
+        );
+        assert_eq!(migrated.voice.custom_voice_apis[0].api_key, "");
+        assert_eq!(
+            migrated.voice.custom_voice_apis[0].secret_ref.as_deref(),
+            Some("voice:custom:sarvam")
+        );
+        assert_eq!(migrated.custom_api_providers[0].api_key, "");
+        assert_eq!(
+            migrated.custom_api_providers[0].secret_ref.as_deref(),
+            Some("api:openrouter")
+        );
+
+        // Verify secrets are now in the secret store and scrubbed from settings.json on disk.
+        assert_eq!(
+            secret_store
+                .get_secret("voice:default")
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "gsk_legacy_voice_key_123456"
+        );
+        assert_eq!(
+            secret_store
+                .get_secret("voice:custom:sarvam")
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "sarvam_legacy_key_7890"
+        );
+        assert_eq!(
+            secret_store
+                .get_secret("api:openrouter")
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "sk-or-v1-legacy-openrouter"
+        );
+
+        let disk_raw = fs::read_to_string(store.path()).unwrap();
+        assert!(!disk_raw.contains("gsk_legacy_voice_key_123456"));
+        assert!(!disk_raw.contains("sarvam_legacy_key_7890"));
+        assert!(!disk_raw.contains("sk-or-v1-legacy-openrouter"));
+    }
+
+    #[test]
+    fn scrub_settings_for_storage_vaults_new_keys_and_allows_save() {
+        let temp = TempDir::new().expect("create temp dir");
+        let store = SettingsStore::new(temp.path().to_path_buf()).expect("create store");
+        let secret_store = MemorySecretStore::new();
+
+        let mut settings = AppSettings::default();
+        settings.custom_api_providers.push(ApiProviderConfig {
+            id: "deepseek".to_string(),
+            display_name: "DeepSeek".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            model: "deepseek-chat".to_string(),
+            api_key: "sk-deepseek-new-secret".to_string(),
+            secret_ref: None,
+            system_prompt: None,
+        });
+
+        scrub_settings_for_storage(&mut settings, &secret_store).unwrap();
+        store.save(&settings).unwrap();
+
+        assert_eq!(settings.custom_api_providers[0].api_key, "");
+        assert_eq!(
+            settings.custom_api_providers[0].secret_ref.as_deref(),
+            Some("api:deepseek")
+        );
+        assert_eq!(
+            secret_store
+                .get_secret("api:deepseek")
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "sk-deepseek-new-secret"
+        );
     }
 
     #[test]

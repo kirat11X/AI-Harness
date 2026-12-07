@@ -12,6 +12,7 @@ import type {
   ProviderInfo,
   RouteAndSpawnResult,
   RoutedTask,
+  SecretMetadata,
   SshHostConfig,
   SshTestResult,
   StoredSshKeyInfo,
@@ -146,6 +147,7 @@ export const FALLBACK_SETTINGS: AppSettings = {
   models: {
     ollama_url: 'http://127.0.0.1:11434',
     router_model: 'qwen2.5:3b',
+    github_pat_secret_ref: null,
   },
   voice: {
     engine: 'moonshine',
@@ -158,6 +160,7 @@ export const FALLBACK_SETTINGS: AppSettings = {
     api_base_url: 'https://api.groq.com/openai/v1',
     api_model: 'whisper-large-v3-turbo',
     api_key: '',
+    api_secret_ref: null,
     custom_voice_apis: [],
     active_voice_api_id: null,
   },
@@ -291,9 +294,15 @@ export const tauriApi = {
     return {
       ...FALLBACK_SETTINGS,
       ...loaded,
+      models: {
+        ...FALLBACK_SETTINGS.models,
+        ...loaded.models,
+        github_pat_secret_ref: loaded.models?.github_pat_secret_ref ?? null,
+      },
       voice: {
         ...FALLBACK_SETTINGS.voice,
         ...loaded.voice,
+        api_secret_ref: loaded.voice?.api_secret_ref ?? null,
         custom_voice_apis: loaded.voice?.custom_voice_apis ?? [],
         active_voice_api_id: loaded.voice?.active_voice_api_id ?? null,
       },
@@ -305,6 +314,26 @@ export const tauriApi = {
 
   saveSettings(settings: AppSettings): Promise<void> {
     return callCommand<void>('save_settings', { settings });
+  },
+
+  setSecret(refId: string, value: string): Promise<SecretMetadata> {
+    return callCommand<SecretMetadata>('set_secret', { refId, value });
+  },
+
+  deleteSecret(refId: string): Promise<void> {
+    return callCommand<void>('delete_secret', { refId });
+  },
+
+  async getSecretMetadata(refId: string): Promise<SecretMetadata> {
+    if (!isTauriRuntime()) {
+      return {
+        ref_id: refId,
+        configured: false,
+        masked_hint: null,
+        backend: 'preview',
+      };
+    }
+    return callCommand<SecretMetadata>('get_secret_metadata', { refId });
   },
 
   listOllamaModels(ollamaUrl: string | null): Promise<string[]> {

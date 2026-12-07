@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-default-workdir"
+description = "Enables the get_default_workdir command without any pre-configured scope."
+commands.allow = ["get_default_workdir"]
+
+[[permission]]
+identifier = "deny-get-default-workdir"
+description = "Denies the get_default_workdir command without any pre-configured scope."
+commands.deny = ["get_default_workdir"]

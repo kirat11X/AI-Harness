@@ -9,11 +9,12 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use secrecy::SecretString;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-use tauri_plugin_sql::{Migration, MigrationKind};
+use zeroize::Zeroize;
 
 use crate::config::{AppSettings, SettingsStore, SshHostConfig};
 use crate::core::profile::{
@@ -23,6 +24,7 @@ use crate::core::router::{LocalRouter, RoutedTask};
 use crate::core::runner::{
     ApiProviderConfig, BrowserHost, BrowserLaunchRequest, BrowserProviderConfig, ProviderConfig,
 };
+use crate::core::secrets::SecretMetadata;
 use crate::core::vault::{
     GitHubBulkImportResponse, GitHubVaultSource, SkillVault, VaultItem, VaultItemMeta, VaultKind,
 };
@@ -1352,9 +1354,43 @@ async fn voice_stop_and_route(
     Ok(VoiceRouteResponse { transcript, routed })
 }
 
+fn redact_settings_for_ui(mut settings: AppSettings) -> AppSettings {
+    settings.voice.api_key.zeroize();
+    for item in &mut settings.voice.custom_voice_apis {
+        item.api_key.zeroize();
+    }
+    for provider in &mut settings.custom_api_providers {
+        provider.api_key.zeroize();
+    }
+    settings
+}
+
+#[tauri::command]
+async fn set_secret(
+    orch: State<'_, Orchestrator>,
+    ref_id: String,
+    value: String,
+) -> Result<SecretMetadata, String> {
+    let secret = SecretString::from(value);
+    orch.set_secret_value(&ref_id, &secret).map_err(err_str)
+}
+
+#[tauri::command]
+async fn delete_secret(orch: State<'_, Orchestrator>, ref_id: String) -> Result<(), String> {
+    orch.delete_secret(&ref_id).map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_secret_metadata(
+    orch: State<'_, Orchestrator>,
+    ref_id: String,
+) -> Result<SecretMetadata, String> {
+    orch.get_secret_metadata(&ref_id).map_err(err_str)
+}
+
 #[tauri::command]
 async fn get_settings(orch: State<'_, Orchestrator>) -> Result<AppSettings, String> {
-    Ok(orch.get_settings())
+    Ok(redact_settings_for_ui(orch.get_settings()))
 }
 
 #[tauri::command]
@@ -1362,7 +1398,9 @@ async fn save_settings(
     orch: State<'_, Orchestrator>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    orch.save_settings(settings).map_err(err_str)
+    orch.save_settings(settings)
+        .map(redact_settings_for_ui)
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1438,30 +1476,6 @@ async fn open_browser_login(
 }
 
 pub fn run() {
-    let migrations = vec![Migration {
-        version: 1,
-        description: "create_sessions_and_usage_logs",
-        sql: "CREATE TABLE IF NOT EXISTS sessions (
-                tab_id TEXT PRIMARY KEY,
-                target_id TEXT NOT NULL,
-                provider_id TEXT NOT NULL,
-                profile_id TEXT NOT NULL,
-                workdir TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS usage_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tab_id TEXT,
-                provider_id TEXT NOT NULL,
-                profile_id TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                detail TEXT,
-                created_at TEXT NOT NULL
-            );",
-        kind: MigrationKind::Up,
-    }];
-
     tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -1525,11 +1539,6 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(
-            tauri_plugin_sql::Builder::default()
-                .add_migrations("sqlite:ai_harness.db", migrations)
-                .build(),
-        )
         .setup(|app| {
             let settings_store = SettingsStore::default_location()?;
             let settings = settings_store.load()?;
@@ -1603,6 +1612,9 @@ pub fn run() {
             voice_stop_and_route,
             get_settings,
             save_settings,
+            set_secret,
+            delete_secret,
+            get_secret_metadata,
             list_ollama_models,
             test_ssh_host,
             register_cli_provider,
@@ -1641,5 +1653,52 @@ mod ssh_key_tests {
         let listed = list_keys_in_dir(tmp.path()).expect("list keys");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "aws_prod.pem");
+    }
+
+    #[test]
+    fn redact_settings_for_ui_clears_all_inline_api_keys() {
+        let mut settings = AppSettings::default();
+        settings.models.github_pat_secret_ref = Some("github:pat".to_string());
+        settings.voice.api_key = "gsk_inline_voice".to_string();
+        settings.voice.api_secret_ref = Some("voice:default".to_string());
+        settings.voice.custom_voice_apis.push(crate::config::CustomVoiceApiConfig {
+            id: "groq".to_string(),
+            label: "Groq".to_string(),
+            provider: crate::config::VoiceApiProvider::Groq,
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            model: "whisper-large-v3-turbo".to_string(),
+            api_key: "gsk_custom_voice".to_string(),
+            secret_ref: Some("voice:custom:groq".to_string()),
+        });
+        settings.custom_api_providers.push(ApiProviderConfig {
+            id: "openai".to_string(),
+            display_name: "OpenAI".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            api_key: "sk-inline-provider".to_string(),
+            secret_ref: Some("api:openai".to_string()),
+            system_prompt: None,
+        });
+
+        let redacted = redact_settings_for_ui(settings);
+        assert!(redacted.voice.api_key.is_empty());
+        assert_eq!(
+            redacted.voice.api_secret_ref.as_deref(),
+            Some("voice:default")
+        );
+        assert!(redacted.voice.custom_voice_apis[0].api_key.is_empty());
+        assert_eq!(
+            redacted.voice.custom_voice_apis[0].secret_ref.as_deref(),
+            Some("voice:custom:groq")
+        );
+        assert!(redacted.custom_api_providers[0].api_key.is_empty());
+        assert_eq!(
+            redacted.custom_api_providers[0].secret_ref.as_deref(),
+            Some("api:openai")
+        );
+        assert_eq!(
+            redacted.models.github_pat_secret_ref.as_deref(),
+            Some("github:pat")
+        );
     }
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-send-prompt-to-tab"
+description = "Enables the send_prompt_to_tab command without any pre-configured scope."
+commands.allow = ["send_prompt_to_tab"]
+
+[[permission]]
+identifier = "deny-send-prompt-to-tab"
+description = "Denies the send_prompt_to_tab command without any pre-configured scope."
+commands.deny = ["send_prompt_to_tab"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-shared-browser-account"
+description = "Enables the import_shared_browser_account command without any pre-configured scope."
+commands.allow = ["import_shared_browser_account"]
+
+[[permission]]
+identifier = "deny-import-shared-browser-account"
+description = "Denies the import_shared_browser_account command without any pre-configured scope."
+commands.deny = ["import_shared_browser_account"]

@@ -1,15 +1,17 @@
 //! 3-tier swappable voice transcription (`MoonshineTranscriber`, `WhisperLargeTranscriber`, `ApiTranscriber`),
 //! shared `cpal` `AudioRecorder`, audio DSP helpers, and `VoiceService` hot-swapping.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 use crate::config::{MoonshineArchKind, VoiceEngineKind, VoiceSettings};
+use crate::core::redactor::SecretRedactor;
+use crate::core::secrets::{MemorySecretStore, SecretStore};
 
 #[cfg(feature = "local-voice")]
 use anyhow::Context;
@@ -782,13 +784,26 @@ impl VoiceTranscriber for WhisperLargeTranscriber {
 }
 
 /// Tier 3 (Cloud Fast): OpenAI-compatible `/audio/transcriptions` REST client (Groq / OpenAI / Custom).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiTranscriber {
     base_url: String,
     model: String,
+    secret_ref: Option<String>,
     api_key: String,
     language: Option<String>,
     client: reqwest::Client,
+    secret_store: Arc<dyn SecretStore>,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl std::fmt::Debug for ApiTranscriber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiTranscriber")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("secret_ref", &self.secret_ref)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -835,12 +850,56 @@ impl ApiTranscriber {
         api_key: String,
         language: Option<String>,
     ) -> Self {
+        Self::with_security(
+            base_url,
+            model,
+            None,
+            api_key,
+            language,
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(SecretRedactor::new_empty()),
+        )
+    }
+
+    pub fn with_security(
+        base_url: String,
+        model: String,
+        secret_ref: Option<String>,
+        api_key: String,
+        language: Option<String>,
+        secret_store: Arc<dyn SecretStore>,
+        redactor: Arc<SecretRedactor>,
+    ) -> Self {
         Self {
             base_url,
             model,
+            secret_ref,
             api_key,
             language,
             client: crate::core::build_http_client(std::time::Duration::from_secs(120)),
+            secret_store,
+            redactor,
+        }
+    }
+
+    fn resolve_api_key(&self) -> Option<SecretString> {
+        if let Some(ref_id) = self
+            .secret_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(Some(sec)) = self.secret_store.get_secret(ref_id) {
+                if !sec.expose_secret().trim().is_empty() {
+                    return Some(sec);
+                }
+            }
+        }
+        let inline = self.api_key.trim();
+        if inline.is_empty() {
+            None
+        } else {
+            Some(SecretString::from(inline.to_string()))
         }
     }
 }
@@ -852,12 +911,12 @@ impl VoiceTranscriber for ApiTranscriber {
     }
 
     async fn transcribe(&self, pcm_audio: &[f32]) -> Result<String> {
-        let api_key = self.api_key.trim();
-        if api_key.is_empty() {
+        let Some(resolved_key) = self.resolve_api_key() else {
             bail!(
                 "Cloud speech-to-text API key is not configured. Open Settings -> Voice -> Cloud API and enter your API key."
             );
-        }
+        };
+        let api_key = resolved_key.expose_secret().trim();
 
         if pcm_audio.is_empty() {
             return Ok(String::new());
@@ -905,24 +964,22 @@ impl VoiceTranscriber for ApiTranscriber {
             (ep, req)
         };
 
-        let resp = request
-            .send()
-            .await
-            .map_err(|e| anyhow!("Failed to reach transcription API at '{endpoint}': {e}"))?;
+        let resp = request.send().await.map_err(|e| {
+            let scrubbed = self.redactor.scrub_str(&e.to_string());
+            anyhow!("Failed to reach transcription API at '{endpoint}': {scrubbed}")
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            bail!(
-                "Transcription API at '{endpoint}' returned HTTP {status}: {}",
-                body.trim()
-            );
+            let scrubbed = self.redactor.scrub_str(body.trim());
+            bail!("Transcription API at '{endpoint}' returned HTTP {status}: {scrubbed}");
         }
 
-        let parsed: ApiTranscriptionResponse = resp
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse transcription API JSON response: {e}"))?;
+        let parsed: ApiTranscriptionResponse = resp.json().await.map_err(|e| {
+            let scrubbed = self.redactor.scrub_str(&e.to_string());
+            anyhow!("Failed to parse transcription API JSON response: {scrubbed}")
+        })?;
 
         let out = parsed
             .transcript
@@ -937,19 +994,51 @@ pub struct VoiceService {
     recorder: AudioRecorder,
     settings: RwLock<VoiceSettings>,
     transcriber: RwLock<Arc<dyn VoiceTranscriber>>,
+    secret_store: Arc<dyn SecretStore>,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl VoiceService {
     pub fn from_settings(settings: VoiceSettings) -> Self {
-        let transcriber = Self::build_transcriber(&settings);
+        Self::from_settings_with_security(
+            settings,
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(SecretRedactor::new_empty()),
+        )
+    }
+
+    pub fn from_settings_with_security(
+        settings: VoiceSettings,
+        secret_store: Arc<dyn SecretStore>,
+        redactor: Arc<SecretRedactor>,
+    ) -> Self {
+        let transcriber = Self::build_transcriber_with_security(
+            &settings,
+            Arc::clone(&secret_store),
+            Arc::clone(&redactor),
+        );
         Self {
             recorder: AudioRecorder::new(),
             settings: RwLock::new(settings),
             transcriber: RwLock::new(transcriber),
+            secret_store,
+            redactor,
         }
     }
 
     pub fn build_transcriber(settings: &VoiceSettings) -> Arc<dyn VoiceTranscriber> {
+        Self::build_transcriber_with_security(
+            settings,
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(SecretRedactor::new_empty()),
+        )
+    }
+
+    pub fn build_transcriber_with_security(
+        settings: &VoiceSettings,
+        secret_store: Arc<dyn SecretStore>,
+        redactor: Arc<SecretRedactor>,
+    ) -> Arc<dyn VoiceTranscriber> {
         match settings.engine {
             VoiceEngineKind::Moonshine => Arc::new(MoonshineTranscriber::new(
                 settings.moonshine_model_dir.clone(),
@@ -960,19 +1049,26 @@ impl VoiceService {
                 settings.language.clone(),
             )),
             VoiceEngineKind::Api => {
-                let (base_url, model, api_key) = settings.resolved_api_credentials();
-                Arc::new(ApiTranscriber::new(
+                let (base_url, model, secret_ref, api_key) = settings.resolved_api_target();
+                Arc::new(ApiTranscriber::with_security(
                     base_url.to_string(),
                     model.to_string(),
+                    secret_ref.map(ToString::to_string),
                     api_key.to_string(),
                     settings.language.clone(),
+                    secret_store,
+                    redactor,
                 ))
             }
         }
     }
 
     pub fn reconfigure(&self, settings: VoiceSettings) {
-        let next_transcriber = Self::build_transcriber(&settings);
+        let next_transcriber = Self::build_transcriber_with_security(
+            &settings,
+            Arc::clone(&self.secret_store),
+            Arc::clone(&self.redactor),
+        );
         if let Ok(mut guard) = self.transcriber.write() {
             *guard = next_transcriber;
         }
@@ -1037,8 +1133,13 @@ impl VoiceService {
                 cfg!(feature = "local-voice") && file_is_non_empty(&s.whisper_model_path)
             }
             VoiceEngineKind::Api => {
-                let (_base_url, _model, api_key) = s.resolved_api_credentials();
-                !api_key.trim().is_empty()
+                let (_base_url, _model, secret_ref, api_key) = s.resolved_api_target();
+                let has_vaulted = secret_ref
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .and_then(|r| self.secret_store.metadata(r).ok())
+                    .is_some_and(|m| m.configured);
+                has_vaulted || !api_key.trim().is_empty()
             }
         }
     }

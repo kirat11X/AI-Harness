@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Cpu, Eye, EyeOff, KeyRound, Plus, X } from 'lucide-react';
-import { formatError } from '../lib/tauri';
+import { formatError, tauriApi } from '../lib/tauri';
 import type { ApiProviderConfig } from '../types/harness';
 
 interface QuickApiModalProps {
@@ -115,16 +115,19 @@ export const QuickApiModal: React.FC<QuickApiModalProps> = ({
     }
 
     const id = slugify(preset !== 'custom' && cleanName === PRESETS[preset].displayName ? PRESETS[preset].id : cleanName) || `api-${Date.now()}`;
+    const secretRef = `api:${id}`;
 
     setBusy(true);
     setError(null);
     try {
+      await tauriApi.setSecret(secretRef, cleanKey);
       await onSaveAndSelect({
         id,
         display_name: cleanName,
         base_url: cleanUrl,
         model: cleanModel,
-        api_key: cleanKey,
+        api_key: '',
+        secret_ref: secretRef,
         system_prompt: null,
       });
       setApiKey('');

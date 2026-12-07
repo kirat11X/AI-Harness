@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-register-browser-provider"
+description = "Enables the register_browser_provider command without any pre-configured scope."
+commands.allow = ["register_browser_provider"]
+
+[[permission]]
+identifier = "deny-register-browser-provider"
+description = "Denies the register_browser_provider command without any pre-configured scope."
+commands.deny = ["register_browser_provider"]

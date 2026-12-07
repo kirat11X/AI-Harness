@@ -5,11 +5,15 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{SecondsFormat, Utc};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::{AppSettings, SettingsStore, SshHostConfig, VoiceEngineKind};
+use crate::config::{
+    scrub_settings_for_storage, AppSettings, SettingsStore, SshHostConfig, VoiceEngineKind,
+};
 use crate::core::profile::{AccountProfile, ProfileManager, ProfileStatus};
+use crate::core::redactor::SecretRedactor;
 use crate::core::router::{LocalRouter, OllamaSpanClassifier, RoutedTask, TranscriptRouter};
 use crate::core::runner::{
     binary_exists_on_path, default_browser_providers, default_cli_providers, normalize_browser_id,
@@ -17,6 +21,7 @@ use crate::core::runner::{
     BrowserProviderConfig, BrowserResearchRunner, CliPtyRunner, ProviderConfig, RunnerKind,
     TaskPayload,
 };
+use crate::core::secrets::{default_secret_store, MemorySecretStore, SecretMetadata, SecretStore};
 use crate::core::vault::{
     GitHubBulkImportResponse, GitHubVaultSource, SkillVault, VaultItem, VaultItemMeta, VaultKind,
     VaultStore,
@@ -148,6 +153,27 @@ pub struct Orchestrator {
     settings: RwLock<AppSettings>,
     tabs: Arc<RwLock<HashMap<String, InternalTab>>>,
     event_sink: Arc<dyn EventSink>,
+    secret_store: Arc<dyn SecretStore>,
+    redactor: Arc<SecretRedactor>,
+}
+
+fn warm_secret_store_from_settings(store: &dyn SecretStore, settings: &AppSettings) {
+    if let Some(ref_id) = settings.models.github_pat_secret_ref.as_deref() {
+        let _ = store.get_secret(ref_id);
+    }
+    if let Some(ref_id) = settings.voice.api_secret_ref.as_deref() {
+        let _ = store.get_secret(ref_id);
+    }
+    for custom_voice in &settings.voice.custom_voice_apis {
+        if let Some(ref_id) = custom_voice.secret_ref.as_deref() {
+            let _ = store.get_secret(ref_id);
+        }
+    }
+    for api_provider in &settings.custom_api_providers {
+        if let Some(ref_id) = api_provider.secret_ref.as_deref() {
+            let _ = store.get_secret(ref_id);
+        }
+    }
 }
 
 impl Orchestrator {
@@ -160,11 +186,41 @@ impl Orchestrator {
         browser_host: Arc<dyn BrowserHost>,
         event_sink: Arc<dyn EventSink>,
     ) -> Result<Self> {
-        let settings = settings_store.load()?;
+        let secret_store = default_secret_store(settings_store.root_dir());
+        Self::new_with_secrets(
+            settings_store,
+            profiles,
+            router,
+            vault,
+            browser_host,
+            event_sink,
+            secret_store,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_secrets(
+        settings_store: SettingsStore,
+        profiles: ProfileManager,
+        router: Arc<LocalRouter>,
+        vault: Arc<SkillVault>,
+        browser_host: Arc<dyn BrowserHost>,
+        event_sink: Arc<dyn EventSink>,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Result<Self> {
+        let settings = settings_store.migrate_legacy_secrets(secret_store.as_ref())?;
+        warm_secret_store_from_settings(secret_store.as_ref(), &settings);
+        let redactor = Arc::new(SecretRedactor::from_secret_store(secret_store.as_ref()));
+        vault.set_redactor(Arc::clone(&redactor));
+
         router.update_ollama_config(&settings.models.ollama_url, &settings.models.router_model);
         let router_trait: Arc<dyn TranscriptRouter> = router.clone();
-        let voice = Arc::new(VoiceService::from_settings(settings.voice.clone()));
-        Ok(Self::with_custom_router(
+        let voice = Arc::new(VoiceService::from_settings_with_security(
+            settings.voice.clone(),
+            Arc::clone(&secret_store),
+            Arc::clone(&redactor),
+        ));
+        Ok(Self::with_custom_router_and_security(
             settings_store,
             settings,
             profiles,
@@ -174,6 +230,8 @@ impl Orchestrator {
             voice,
             browser_host,
             event_sink,
+            secret_store,
+            redactor,
         ))
     }
 
@@ -189,6 +247,38 @@ impl Orchestrator {
         browser_host: Arc<dyn BrowserHost>,
         event_sink: Arc<dyn EventSink>,
     ) -> Self {
+        let secret_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let redactor = Arc::new(SecretRedactor::new_empty());
+        Self::with_custom_router_and_security(
+            settings_store,
+            settings,
+            profiles,
+            router,
+            local_router_handle,
+            vault,
+            voice,
+            browser_host,
+            event_sink,
+            secret_store,
+            redactor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_custom_router_and_security(
+        settings_store: SettingsStore,
+        settings: AppSettings,
+        profiles: ProfileManager,
+        router: Arc<dyn TranscriptRouter>,
+        local_router_handle: Option<Arc<LocalRouter>>,
+        vault: Arc<SkillVault>,
+        voice: Arc<VoiceService>,
+        browser_host: Arc<dyn BrowserHost>,
+        event_sink: Arc<dyn EventSink>,
+        secret_store: Arc<dyn SecretStore>,
+        redactor: Arc<SecretRedactor>,
+    ) -> Self {
+        vault.set_redactor(Arc::clone(&redactor));
         let custom_providers = settings.custom_providers.clone();
         let custom_api_providers = settings.custom_api_providers.clone();
         let custom_browser_providers = settings.custom_browser_providers.clone();
@@ -207,6 +297,8 @@ impl Orchestrator {
             settings: RwLock::new(settings),
             tabs: Arc::new(RwLock::new(HashMap::new())),
             event_sink,
+            secret_store,
+            redactor,
         };
 
         for cfg in default_cli_providers() {
@@ -228,10 +320,44 @@ impl Orchestrator {
         orch
     }
 
+    pub fn secret_store(&self) -> &Arc<dyn SecretStore> {
+        &self.secret_store
+    }
+
+    pub fn redactor(&self) -> &Arc<SecretRedactor> {
+        &self.redactor
+    }
+
+    fn refresh_redactor(&self) {
+        self.redactor.refresh_from_store(self.secret_store.as_ref());
+    }
+
+    pub fn set_secret(&self, ref_id: &str, value: &str) -> Result<SecretMetadata> {
+        let secret = SecretString::from(value.to_string());
+        self.set_secret_value(ref_id, &secret)
+    }
+
+    pub fn set_secret_value(&self, ref_id: &str, value: &SecretString) -> Result<SecretMetadata> {
+        let meta = self.secret_store.set_secret(ref_id, value)?;
+        self.refresh_redactor();
+        Ok(meta)
+    }
+
+    pub fn delete_secret(&self, ref_id: &str) -> Result<()> {
+        self.secret_store.delete_secret(ref_id)?;
+        self.refresh_redactor();
+        Ok(())
+    }
+
+    pub fn get_secret_metadata(&self, ref_id: &str) -> Result<SecretMetadata> {
+        self.secret_store.metadata(ref_id)
+    }
+
     pub fn register_cli_provider(&self, cfg: ProviderConfig) {
         let target_id = format!("cli:{}", cfg.id);
         let binary = Some(cfg.binary.clone());
-        let runner: Arc<dyn AgentRunner> = Arc::new(CliPtyRunner::new(cfg));
+        let runner: Arc<dyn AgentRunner> =
+            Arc::new(CliPtyRunner::with_redactor(cfg, Arc::clone(&self.redactor)));
         self.register_runner(target_id, runner, binary);
     }
 
@@ -245,7 +371,11 @@ impl Orchestrator {
         cfg.id = bare_id.clone();
         let target_id = format!("api:{bare_id}");
         let model = Some(cfg.model.clone());
-        let runner: Arc<dyn AgentRunner> = Arc::new(ApiAgentRunner::new(cfg));
+        let runner: Arc<dyn AgentRunner> = Arc::new(ApiAgentRunner::with_security(
+            cfg,
+            Some(Arc::clone(&self.secret_store)),
+            Arc::clone(&self.redactor),
+        ));
         self.register_runner_with_meta(
             target_id,
             runner,
@@ -329,9 +459,11 @@ impl Orchestrator {
             .unwrap_or_default()
     }
 
-    pub fn save_settings(&self, new_settings: AppSettings) -> Result<AppSettings> {
+    pub fn save_settings(&self, mut new_settings: AppSettings) -> Result<AppSettings> {
         let old_settings = self.get_settings();
+        scrub_settings_for_storage(&mut new_settings, self.secret_store.as_ref())?;
         self.settings_store.save(&new_settings)?;
+        self.refresh_redactor();
 
         if let Some(ref router) = self.local_router_handle {
             router.update_ollama_config(
@@ -435,6 +567,41 @@ impl Orchestrator {
         }
 
         let mut updated = self.get_settings();
+        let existing_secret_ref = updated
+            .custom_api_providers
+            .iter()
+            .find(|existing| {
+                existing
+                    .id
+                    .trim()
+                    .strip_prefix("api:")
+                    .unwrap_or(existing.id.trim())
+                    == cfg.id
+            })
+            .and_then(|existing| existing.secret_ref.clone());
+
+        if !cfg.api_key.trim().is_empty() {
+            let ref_id = format!("api:{}", cfg.id);
+            self.secret_store
+                .set_secret(&ref_id, &SecretString::from(cfg.api_key.trim().to_string()))?;
+            cfg.secret_ref = Some(ref_id);
+            cfg.api_key.clear();
+        } else {
+            cfg.api_key.clear();
+            if cfg.secret_ref.is_none() {
+                let candidate_ref = format!("api:{}", cfg.id);
+                if existing_secret_ref.is_some() {
+                    cfg.secret_ref = existing_secret_ref;
+                } else if self
+                    .secret_store
+                    .metadata(&candidate_ref)
+                    .is_ok_and(|m| m.configured)
+                {
+                    cfg.secret_ref = Some(candidate_ref);
+                }
+            }
+        }
+
         if let Some(slot) = updated
             .custom_api_providers
             .iter_mut()
@@ -452,7 +619,9 @@ impl Orchestrator {
             updated.custom_api_providers.push(cfg.clone());
         }
 
+        scrub_settings_for_storage(&mut updated, self.secret_store.as_ref())?;
         self.settings_store.save(&updated)?;
+        self.refresh_redactor();
         if let Ok(mut guard) = self.settings.write() {
             *guard = updated;
         }
@@ -482,6 +651,8 @@ impl Orchestrator {
         });
 
         self.settings_store.save(&updated)?;
+        let _ = self.secret_store.delete_secret(&format!("api:{bare_id}"));
+        self.refresh_redactor();
         if let Ok(mut guard) = self.settings.write() {
             *guard = updated;
         }
@@ -2065,6 +2236,7 @@ mod tests {
                 base_url: "https://api.deepseek.com/v1".to_string(),
                 model: "deepseek-chat".to_string(),
                 api_key: "sk-ds".to_string(),
+                secret_ref: None,
                 system_prompt: None,
             })
             .unwrap();
