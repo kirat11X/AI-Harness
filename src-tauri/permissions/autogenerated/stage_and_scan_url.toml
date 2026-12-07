@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stage-and-scan-url"
+description = "Enables the stage_and_scan_url command without any pre-configured scope."
+commands.allow = ["stage_and_scan_url"]
+
+[[permission]]
+identifier = "deny-stage-and-scan-url"
+description = "Denies the stage_and_scan_url command without any pre-configured scope."
+commands.deny = ["stage_and_scan_url"]

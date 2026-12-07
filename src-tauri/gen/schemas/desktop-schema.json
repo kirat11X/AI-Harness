@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the audit_staged_run_with_ollama command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-audit-staged-run-with-ollama",
+          "markdownDescription": "Enables the audit_staged_run_with_ollama command without any pre-configured scope."
+        },
+        {
           "description": "Enables the create_profile command without any pre-configured scope.",
           "type": "string",
           "const": "allow-create-profile",
@@ -193,6 +199,12 @@
           "type": "string",
           "const": "allow-delete-stored-ssh-key",
           "markdownDescription": "Enables the delete_stored_ssh_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the discard_staged_run command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-discard-staged-run",
+          "markdownDescription": "Enables the discard_staged_run command without any pre-configured scope."
         },
         {
           "description": "Enables the discover_browser_accounts command without any pre-configured scope.",
@@ -241,6 +253,12 @@
           "type": "string",
           "const": "allow-import-ssh-key-content",
           "markdownDescription": "Enables the import_ssh_key_content command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the integrate_staged_run command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-integrate-staged-run",
+          "markdownDescription": "Enables the integrate_staged_run command without any pre-configured scope."
         },
         {
           "description": "Enables the kill_all_tabs command without any pre-configured scope.",
@@ -301,6 +319,12 @@
           "type": "string",
           "const": "allow-open-browser-login",
           "markdownDescription": "Enables the open_browser_login command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_ingested_workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-ingested-workspace",
+          "markdownDescription": "Enables the open_ingested_workspace command without any pre-configured scope."
         },
         {
           "description": "Enables the open_shared_google_login command without any pre-configured scope.",
@@ -393,6 +417,12 @@
           "markdownDescription": "Enables the set_secret command without any pre-configured scope."
         },
         {
+          "description": "Enables the stage_and_scan_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stage-and-scan-url",
+          "markdownDescription": "Enables the stage_and_scan_url command without any pre-configured scope."
+        },
+        {
           "description": "Enables the switch_tab_account command without any pre-configured scope.",
           "type": "string",
           "const": "allow-switch-tab-account",
@@ -483,6 +513,12 @@
           "markdownDescription": "Enables the write_tab_input command without any pre-configured scope."
         },
         {
+          "description": "Denies the audit_staged_run_with_ollama command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-audit-staged-run-with-ollama",
+          "markdownDescription": "Denies the audit_staged_run_with_ollama command without any pre-configured scope."
+        },
+        {
           "description": "Denies the create_profile command without any pre-configured scope.",
           "type": "string",
           "const": "deny-create-profile",
@@ -499,6 +535,12 @@
           "type": "string",
           "const": "deny-delete-stored-ssh-key",
           "markdownDescription": "Denies the delete_stored_ssh_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the discard_staged_run command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-discard-staged-run",
+          "markdownDescription": "Denies the discard_staged_run command without any pre-configured scope."
         },
         {
           "description": "Denies the discover_browser_accounts command without any pre-configured scope.",
@@ -547,6 +589,12 @@
           "type": "string",
           "const": "deny-import-ssh-key-content",
           "markdownDescription": "Denies the import_ssh_key_content command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the integrate_staged_run command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-integrate-staged-run",
+          "markdownDescription": "Denies the integrate_staged_run command without any pre-configured scope."
         },
         {
           "description": "Denies the kill_all_tabs command without any pre-configured scope.",
@@ -607,6 +655,12 @@
           "type": "string",
           "const": "deny-open-browser-login",
           "markdownDescription": "Denies the open_browser_login command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_ingested_workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-ingested-workspace",
+          "markdownDescription": "Denies the open_ingested_workspace command without any pre-configured scope."
         },
         {
           "description": "Denies the open_shared_google_login command without any pre-configured scope.",
@@ -697,6 +751,12 @@
           "type": "string",
           "const": "deny-set-secret",
           "markdownDescription": "Denies the set_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stage_and_scan_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stage-and-scan-url",
+          "markdownDescription": "Denies the stage_and_scan_url command without any pre-configured scope."
         },
         {
           "description": "Denies the switch_tab_account command without any pre-configured scope.",

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-integrate-staged-run"
+description = "Enables the integrate_staged_run command without any pre-configured scope."
+commands.allow = ["integrate_staged_run"]
+
+[[permission]]
+identifier = "deny-integrate-staged-run"
+description = "Denies the integrate_staged_run command without any pre-configured scope."
+commands.deny = ["integrate_staged_run"]

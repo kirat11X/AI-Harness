@@ -17,6 +17,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use zeroize::Zeroize;
 
 use crate::config::{AppSettings, SettingsStore, SshHostConfig};
+use crate::core::github_ingest::IntegrationOutcome;
 use crate::core::profile::{
     discover_system_browser_accounts, AccountProfile, DiscoveredBrowserAccount, ProfileManager,
 };
@@ -31,7 +32,8 @@ use crate::core::vault::{
 use crate::core::voice::{pcm_rms, VoiceModelCatalogItem};
 use crate::core::{EventSink, LimitReachedEvent, TabStatus};
 use crate::orchestrator::{
-    Orchestrator, ProviderInfo, RouteAndSpawnResult, SshTestResult, TabInfo, VoiceStatusInfo,
+    Orchestrator, ProviderInfo, RouteAndSpawnResult, SshTestResult, StagedIngestReport,
+    StagedIntegrationChoice, TabInfo, VoiceStatusInfo,
 };
 
 const EXTRACT_MARKER: &str = "__AI_HARNESS_MD__\n";
@@ -1290,6 +1292,58 @@ async fn vault_remove_github_source(
 }
 
 #[tauri::command]
+async fn stage_and_scan_url(
+    orch: State<'_, Orchestrator>,
+    raw_url: String,
+) -> Result<StagedIngestReport, String> {
+    orch.stage_and_scan_url(&raw_url).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn audit_staged_run_with_ollama(
+    orch: State<'_, Orchestrator>,
+    staged_run_id: String,
+) -> Result<StagedIngestReport, String> {
+    orch.audit_staged_run_with_ollama(&staged_run_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn integrate_staged_run(
+    orch: State<'_, Orchestrator>,
+    staged_run_id: String,
+    choice: StagedIntegrationChoice,
+) -> Result<IntegrationOutcome, String> {
+    orch.integrate_staged_run(&staged_run_id, choice)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn discard_staged_run(
+    orch: State<'_, Orchestrator>,
+    staged_run_id: String,
+) -> Result<(), String> {
+    orch.discard_staged_run(&staged_run_id).map_err(err_str)
+}
+
+#[tauri::command]
+async fn open_ingested_workspace(
+    orch: State<'_, Orchestrator>,
+    staged_run_id: String,
+    destination_parent: Option<String>,
+) -> Result<String, String> {
+    let dest_parent = destination_parent
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let path = orch
+        .open_ingested_workspace(&staged_run_id, dest_parent)
+        .map_err(err_str)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 async fn list_voice_models(
     orch: State<'_, Orchestrator>,
 ) -> Result<Vec<VoiceModelCatalogItem>, String> {
@@ -1604,6 +1658,11 @@ pub fn run() {
             vault_list_github_sources,
             vault_sync_github_sources,
             vault_remove_github_source,
+            stage_and_scan_url,
+            audit_staged_run_with_ollama,
+            integrate_staged_run,
+            discard_staged_run,
+            open_ingested_workspace,
             list_voice_models,
             download_voice_model,
             voice_status,

@@ -1,8 +1,10 @@
+pub mod github_ingest;
 pub mod profile;
 pub mod redactor;
 pub mod router;
 pub mod runner;
 pub mod secrets;
+pub mod skill_scanner;
 pub mod vault;
 pub mod voice;
 

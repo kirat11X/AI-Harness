@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ interface VaultDrawerProps {
   }) => Promise<VaultItemMeta>;
   onDeleteItem: (kind: VaultKind, name: string) => Promise<void>;
   onRefreshVault: () => Promise<void>;
+  onOpenGitHubIngest: (initialUrl?: string) => void;
 }
 
 type DrawerMode = 'library' | 'github';
@@ -68,6 +70,7 @@ export const VaultDrawer: React.FC<VaultDrawerProps> = ({
   onUpsertItem,
   onDeleteItem,
   onRefreshVault,
+  onOpenGitHubIngest,
 }) => {
   const [mode, setMode] = useState<DrawerMode>('library');
   const [filter, setFilter] = useState<FilterTab>('all');
@@ -87,6 +90,7 @@ export const VaultDrawer: React.FC<VaultDrawerProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   // GitHub bulk import & auto-sync state
+  const [quickScanUrl, setQuickScanUrl] = useState('');
   const [reposInput, setReposInput] = useState('');
   const [githubSources, setGithubSources] = useState<GitHubVaultSource[]>([]);
   const [loadingSources, setLoadingSources] = useState(false);
@@ -619,6 +623,45 @@ export const VaultDrawer: React.FC<VaultDrawerProps> = ({
         ) : (
           /* GitHub Bulk Import & Auto-Sync View */
           <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-6">
+            {/* 0. Quick Link Scan & Quarantine Install */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = quickScanUrl.trim();
+                onOpenGitHubIngest(trimmed || undefined);
+              }}
+              className="rounded-xl bg-[#1a1e26]/85 border border-[#3b82f6]/35 p-4 space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-[#38bdf8]" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-white">
+                    Quick Link Scan &amp; Quarantine Install
+                  </h3>
+                </div>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#0d0f12] border border-[#232730] text-[#9ca3af]">
+                  Repo · Tree · Blob · Release · Gist · getdesign.md · .md
+                </span>
+              </div>
+
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <input
+                  type="text"
+                  value={quickScanUrl}
+                  onChange={(e) => setQuickScanUrl(e.target.value)}
+                  placeholder="https://github.com/owner/repo, getdesign.md/..., or raw SKILL.md URL"
+                  className="flex-1 min-w-0 px-3 py-2 rounded-md bg-[#0d0f12] border border-[#232730] focus:border-[#3b82f6] outline-none text-xs font-mono text-[#e5e7eb] placeholder-[#6b7280]"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#3b82f6] hover:bg-[#2563eb] text-xs font-semibold text-white transition-colors cursor-pointer shrink-0"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Scan &amp; Review</span>
+                </button>
+              </div>
+            </form>
+
             {/* 1. Bulk Paste Textarea */}
             <form
               onSubmit={(e) => void handleImportGitHub(e)}

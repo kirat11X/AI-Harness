@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Cpu, Globe, Laptop, OctagonX, Plus, Server, Terminal, X } from 'lucide-react';
 import { CommandBar } from './components/CommandBar';
+import { GitHubIngestModal } from './components/GitHubIngestModal';
 import { ImportAccountsModal } from './components/ImportAccountsModal';
 import { QuickApiModal } from './components/QuickApiModal';
 import { SettingsView, type SettingsTabId } from './components/SettingsView';
@@ -135,11 +136,13 @@ export const App: React.FC = () => {
     }
   }, [tabs, activeTabId, continueTabId, dispatchMode]);
 
-  // Quick Custom API, Force Shutdown, and Browser Account Import modals
+  // Quick Custom API, Force Shutdown, Browser Account Import, and Quarantine Ingest modals
   const [quickApiOpen, setQuickApiOpen] = useState(false);
   const [forceStopOpen, setForceStopOpen] = useState(false);
   const [forceStopBusy, setForceStopBusy] = useState(false);
   const [importAccountsOpen, setImportAccountsOpen] = useState(false);
+  const [ingestModalOpen, setIngestModalOpen] = useState(false);
+  const [ingestInitialUrl, setIngestInitialUrl] = useState<string | null>(null);
 
   // Per-tab PTY output streaming sinks & pre-mount buffer
   const outputSinksRef = useRef<Map<string, (bytes: Uint8Array) => void>>(
@@ -947,6 +950,11 @@ export const App: React.FC = () => {
     await refreshProfilesForProviders(providers);
   };
 
+  const handleOpenGitHubIngest = useCallback((initialUrl?: string) => {
+    setIngestInitialUrl(initialUrl?.trim() ? initialUrl.trim() : null);
+    setIngestModalOpen(true);
+  }, []);
+
   return (
     <div className="h-screen w-screen bg-[#0d0f12] text-[#e5e7eb] flex overflow-hidden">
       {/* Left Sidebar */}
@@ -1078,6 +1086,7 @@ export const App: React.FC = () => {
           onDismissVoiceError={() => setVoiceError(null)}
           onOpenVoiceSettings={handleOpenVoiceSettings}
           onOpenQuickAddApi={() => setQuickApiOpen(true)}
+          onOpenGitHubIngest={handleOpenGitHubIngest}
           onVoicePushToTalk={handleVoicePushToTalk}
           tauriAvailable={tauriAvailable}
         />
@@ -1367,6 +1376,7 @@ export const App: React.FC = () => {
         onUpsertItem={handleUpsertVaultItem}
         onDeleteItem={handleDeleteVaultItem}
         onRefreshVault={refreshVault}
+        onOpenGitHubIngest={handleOpenGitHubIngest}
       />
 
       {/* Voice HUD Modal */}
@@ -1408,6 +1418,38 @@ export const App: React.FC = () => {
         onClose={() => setImportAccountsOpen(false)}
         onImportSharedAccount={handleImportSharedAccount}
         onOpenSharedGoogleLogin={handleOpenSharedGoogleLogin}
+      />
+
+      {/* Universal GitHub / Design / Skill Ingest & Quarantine Review Modal */}
+      <GitHubIngestModal
+        isOpen={ingestModalOpen}
+        initialUrl={ingestInitialUrl}
+        activeWorkdir={activeWorkdir}
+        onClose={() => {
+          setIngestModalOpen(false);
+          setIngestInitialUrl(null);
+        }}
+        onIntegrated={async (outcome) => {
+          await refreshVault();
+          const total =
+            outcome.integrated_skills.length +
+            outcome.integrated_designs.length +
+            outcome.integrated_instructions.length;
+          setSpawnNotice({
+            message: `Integrated ${total} quarantined artifact${total === 1 ? '' : 's'} into Vault & agent paths.`,
+            isFallback: false,
+          });
+        }}
+        onOpenWorkspace={(workdirPath) => {
+          ensureWorkspacePresent(workdirPath);
+          setActiveSshHostId(null);
+          setActiveWorkdir(workdirPath);
+          setActiveView('workspace');
+          setSpawnNotice({
+            message: `Opened ingested repository workspace: ${workdirPath}`,
+            isFallback: false,
+          });
+        }}
       />
 
       {/* Force Stop / Shutdown Confirmation Modal */}

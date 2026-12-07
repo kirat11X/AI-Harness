@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-audit-staged-run-with-ollama"
+description = "Enables the audit_staged_run_with_ollama command without any pre-configured scope."
+commands.allow = ["audit_staged_run_with_ollama"]
+
+[[permission]]
+identifier = "deny-audit-staged-run-with-ollama"
+description = "Denies the audit_staged_run_with_ollama command without any pre-configured scope."
+commands.deny = ["audit_staged_run_with_ollama"]

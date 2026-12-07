@@ -13,10 +13,12 @@ import {
   Plus,
   Send,
   Server,
+  ShieldCheck,
   Sparkles,
   Square,
   X,
 } from 'lucide-react';
+import { extractIngestableUrl, isPureIngestableUrl } from '../lib/ingestUrl';
 import { VoiceModelDropdown } from './VoiceModelDropdown';
 import {
   vaultItemRef,
@@ -70,6 +72,7 @@ interface CommandBarProps {
   onDismissVoiceError: () => void;
   onOpenVoiceSettings: () => void;
   onOpenQuickAddApi: () => void;
+  onOpenGitHubIngest: (initialUrl?: string) => void;
   onVoicePushToTalk: () => Promise<void>;
   tauriAvailable: boolean;
 }
@@ -114,6 +117,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onDismissVoiceError,
   onOpenVoiceSettings,
   onOpenQuickAddApi,
+  onOpenGitHubIngest,
   onVoicePushToTalk,
   tauriAvailable,
 }) => {
@@ -170,12 +174,28 @@ export const CommandBar: React.FC<CommandBarProps> = ({
     return `${tab.display_name} · ${loc} (${tab.profile_label})`;
   };
 
+  const ingestableUrl = useMemo(() => extractIngestableUrl(prompt), [prompt]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       if (prompt.trim() && !dispatching) {
         void onDispatch();
       }
+    }
+  };
+
+  const handlePromptPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData('text');
+    if (!pasted) return;
+    const start = e.currentTarget.selectionStart ?? prompt.length;
+    const end = e.currentTarget.selectionEnd ?? prompt.length;
+    const nextPrompt = `${prompt.slice(0, start)}${pasted}${prompt.slice(end)}`;
+    const pureUrl = isPureIngestableUrl(nextPrompt);
+    if (pureUrl) {
+      requestAnimationFrame(() => {
+        onOpenGitHubIngest(pureUrl);
+      });
     }
   };
 
@@ -617,6 +637,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
               onPromptChange(e.target.value);
               if (previewTasks) setPreviewTasks(null);
             }}
+            onPaste={handlePromptPaste}
             onKeyDown={handleKeyDown}
             rows={3}
             placeholder={
@@ -745,6 +766,18 @@ export const CommandBar: React.FC<CommandBarProps> = ({
               )}
             </button>
           </div>
+
+          {ingestableUrl && (
+            <button
+              type="button"
+              onClick={() => onOpenGitHubIngest(ingestableUrl)}
+              title={`Stage and security-scan ${ingestableUrl}`}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-full bg-[#3b82f6]/15 hover:bg-[#3b82f6]/25 border border-[#3b82f6]/45 text-[11px] font-medium text-[#93c5fd] hover:text-white transition-colors cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+              <span className="truncate">Ingest &amp; Scan Link</span>
+            </button>
+          )}
         </div>
       </div>
 

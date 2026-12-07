@@ -347,3 +347,208 @@ export function vaultItemRef(item: Pick<VaultItemMeta, 'kind' | 'name'>): string
         : 'research';
   return `${folder}/${item.name}`;
 }
+
+// ============================================================================
+// Phase 2 Universal GitHub / Design / Skill Ingest & Security Quarantine Types
+// ============================================================================
+
+export type IngestTarget =
+  | {
+      kind: 'git_hub_repo';
+      owner: string;
+      repo: string;
+    }
+  | {
+      kind: 'git_hub_tree_subpath';
+      owner: string;
+      repo: string;
+      git_ref: string;
+      subpath: string;
+    }
+  | {
+      kind: 'git_hub_blob_file';
+      owner: string;
+      repo: string;
+      git_ref: string;
+      path: string;
+    }
+  | {
+      kind: 'git_hub_release_archive';
+      owner: string;
+      repo: string;
+      tag: string;
+      asset: string;
+    }
+  | {
+      kind: 'git_hub_gist';
+      user: string | null;
+      gist_id: string;
+    }
+  | {
+      kind: 'git_hub_raw_file';
+      owner: string;
+      repo: string;
+      git_ref: string;
+      path: string;
+    }
+  | {
+      kind: 'web_markdown_doc';
+      url: string;
+      host: string;
+      slug: string;
+    };
+
+export type CacheStatus = 'fresh' | 'cached304' | 'git_cloned';
+
+export interface StagedIngestion {
+  run_id: string;
+  raw_url: string;
+  target: IngestTarget;
+  staging_dir: string;
+  content_root: string;
+  content_sha256: string;
+  cache_status: CacheStatus;
+  etag: string | null;
+  last_modified: string | null;
+  rate_limit_remaining: number | null;
+  rate_limit_reset: number | null;
+  files_staged: number;
+  total_bytes: number;
+}
+
+export type PrimaryArtifactKind =
+  | 'single_skill'
+  | 'multi_skill_collection'
+  | 'agent_plugin'
+  | 'design_doc'
+  | 'design_collection'
+  | 'project_instructions'
+  | 'code_repository';
+
+export interface DiscoveredSkillCandidate {
+  slug: string;
+  name: string | null;
+  parent_dir_name: string;
+  rel_dir: string;
+  rel_skill_md: string;
+  description: string | null;
+  license: string | null;
+  compatibility: string | null;
+  metadata: Record<string, string>;
+  allowed_tools: string[];
+  tags: string[];
+  has_scripts: boolean;
+  has_references: boolean;
+  has_assets: boolean;
+  body_lines: number;
+  estimated_tokens: number;
+  validation_warnings: string[];
+  validation_errors: string[];
+}
+
+export interface DiscoveredDesignCandidate {
+  slug: string;
+  title: string;
+  description: string;
+  rel_path: string;
+  parent_dir_name: string;
+  line_count: number;
+}
+
+export interface DiscoveredPluginCandidate {
+  manifest_path: string;
+  name: string | null;
+  description: string | null;
+  version: string | null;
+  plugin_format: string;
+  mcp_servers: string[];
+  mcp_disabled_by_default: boolean;
+}
+
+export interface DiscoveredInstructionFile {
+  rel_path: string;
+  kind: string;
+  line_count: number;
+  byte_len: number;
+  has_frontmatter: boolean;
+  validation_warnings: string[];
+}
+
+export interface CodebaseInfo {
+  primary_language: string;
+  manifest_files: string[];
+  suggested_workspace_name: string;
+}
+
+export interface ClassificationReport {
+  primary_kind: PrimaryArtifactKind;
+  discovered_skills: DiscoveredSkillCandidate[];
+  discovered_designs: DiscoveredDesignCandidate[];
+  discovered_plugins: DiscoveredPluginCandidate[];
+  instruction_files: DiscoveredInstructionFile[];
+  codebase_info: CodebaseInfo | null;
+}
+
+export type ScanSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
+
+export type ScanVerdict = 'pass' | 'warning' | 'review_required' | 'blocked';
+
+export interface ScanFinding {
+  id: string;
+  severity: ScanSeverity;
+  title: string;
+  description: string;
+  file_path: string;
+  line: number | null;
+  snippet: string | null;
+  decoded_hidden_text: string | null;
+}
+
+export interface OllamaAuditNote {
+  model: string;
+  file_path: string | null;
+  summary: string;
+  risk_notes: string[];
+  created_at: string;
+}
+
+export interface SecurityScanReport {
+  verdict: ScanVerdict;
+  findings: ScanFinding[];
+  scanned_files: number;
+  skipped_binary_files: number;
+  critical_count: number;
+  high_count: number;
+  medium_count: number;
+  low_count: number;
+  info_count: number;
+  has_bundled_mcp: boolean;
+  ollama_notes: OllamaAuditNote[];
+}
+
+export interface StagedIngestReport {
+  staged_run_id: string;
+  staged: StagedIngestion;
+  classification: ClassificationReport;
+  scan_report: SecurityScanReport;
+}
+
+export interface StagedIntegrationChoice {
+  selected_skill_slugs: string[];
+  selected_design_slugs: string[];
+  selected_instruction_paths: string[];
+  project_repo_dir: string | null;
+  integrate_global: boolean;
+  inject_harness_context: boolean;
+  force_approve: boolean;
+}
+
+export interface IntegrationOutcome {
+  integrated_skills: VaultItemMeta[];
+  integrated_designs: VaultItemMeta[];
+  integrated_instructions: string[];
+  project_links: string[];
+  global_links: string[];
+  gemini_skills_config_updated: boolean;
+  git_exclude_updated: boolean;
+}

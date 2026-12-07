@@ -8,6 +8,7 @@ import type {
   DiscoveredBrowserAccount,
   GitHubBulkImportResponse,
   GitHubVaultSource,
+  IntegrationOutcome,
   ProviderConfig,
   ProviderInfo,
   RouteAndSpawnResult,
@@ -15,6 +16,8 @@ import type {
   SecretMetadata,
   SshHostConfig,
   SshTestResult,
+  StagedIngestReport,
+  StagedIntegrationChoice,
   StoredSshKeyInfo,
   TabInfo,
   TabLimitReachedEvent,
@@ -535,6 +538,41 @@ export const tauriApi = {
   vaultRemoveGitHubSource(sourceId: string): Promise<GitHubVaultSource[]> {
     return callCommand<GitHubVaultSource[]>('vault_remove_github_source', {
       sourceId,
+    });
+  },
+
+  // Universal GitHub / Design / Skill Ingest & Security Quarantine
+  stageAndScanUrl(rawUrl: string): Promise<StagedIngestReport> {
+    return callCommand<StagedIngestReport>('stage_and_scan_url', { rawUrl });
+  },
+
+  auditStagedRunWithOllama(stagedRunId: string): Promise<StagedIngestReport> {
+    return callCommand<StagedIngestReport>('audit_staged_run_with_ollama', {
+      stagedRunId,
+    });
+  },
+
+  integrateStagedRun(
+    stagedRunId: string,
+    choice: StagedIntegrationChoice
+  ): Promise<IntegrationOutcome> {
+    return callCommand<IntegrationOutcome>('integrate_staged_run', {
+      stagedRunId,
+      choice,
+    });
+  },
+
+  discardStagedRun(stagedRunId: string): Promise<void> {
+    return callCommand<void>('discard_staged_run', { stagedRunId });
+  },
+
+  openIngestedWorkspace(
+    stagedRunId: string,
+    destinationParent: string | null = null
+  ): Promise<string> {
+    return callCommand<string>('open_ingested_workspace', {
+      stagedRunId,
+      destinationParent,
     });
   },
 

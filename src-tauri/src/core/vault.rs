@@ -72,6 +72,12 @@ pub struct GitHubVaultSource {
     pub local_clone_dir: String,
     pub last_synced_at: String,
     pub imported_refs: Vec<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub rate_limit_remaining: Option<u64>,
 }
 
 /// Per-repository outcome returned by bulk GitHub Vault import or sync.
@@ -715,6 +721,58 @@ impl SkillVault {
         self.read_sources_unlocked()
     }
 
+    /// Updates HTTP cache & rate-limit metadata (`etag`, `last_modified`, `rate_limit_remaining`)
+    /// for a matching source in `<vault_root>/sources.json`. Creates an entry if `source_id`
+    /// is non-empty and not yet tracked.
+    pub fn upsert_github_source_http_meta(
+        &self,
+        source_id: &str,
+        repo_url: &str,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        rate_limit_remaining: Option<u64>,
+    ) -> Result<()> {
+        let trimmed_id = source_id.trim();
+        if trimmed_id.is_empty() {
+            return Ok(());
+        }
+        let _guard = self
+            .lock
+            .write()
+            .map_err(|_| anyhow!("vault lock poisoned"))?;
+        let mut sources = self.read_sources_unlocked().unwrap_or_default();
+        if let Some(slot) = sources
+            .iter_mut()
+            .find(|s| s.id == trimmed_id || s.repo_url == repo_url)
+        {
+            if etag.is_some() {
+                slot.etag = etag;
+            }
+            if last_modified.is_some() {
+                slot.last_modified = last_modified;
+            }
+            if rate_limit_remaining.is_some() {
+                slot.rate_limit_remaining = rate_limit_remaining;
+            }
+            slot.last_synced_at = now_rfc3339();
+        } else {
+            sources.push(GitHubVaultSource {
+                id: trimmed_id.to_string(),
+                repo_url: repo_url.to_string(),
+                subpath: None,
+                branch: None,
+                local_clone_dir: String::new(),
+                last_synced_at: now_rfc3339(),
+                imported_refs: Vec::new(),
+                etag,
+                last_modified,
+                rate_limit_remaining,
+            });
+            sources.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        self.write_sources_unlocked(&sources)
+    }
+
     /// Removes a subscribed source from `sources.json` and deletes its local clone directory if present.
     pub fn remove_github_source(&self, source_id: &str) -> Result<Vec<GitHubVaultSource>> {
         let trimmed = source_id.trim();
@@ -896,6 +954,9 @@ impl SkillVault {
             local_clone_dir: clone_dir.to_string_lossy().into_owned(),
             last_synced_at: now_rfc3339(),
             imported_refs,
+            etag: None,
+            last_modified: None,
+            rate_limit_remaining: None,
         };
 
         let result = GitHubImportItemResult {
@@ -1473,7 +1534,7 @@ fn link_or_copy_file(src: &Path, dst: &Path) -> Result<InjectionMethod> {
     }
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create parent directory {}", parent.display()))?;
