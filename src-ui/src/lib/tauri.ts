@@ -34,6 +34,8 @@ import type {
   VoiceRouteResponse,
   VoiceStateEvent,
   VoiceStatusInfo,
+  WorkspaceIsolationMode,
+  WorktreeDiffSummary,
 } from '../types/harness';
 
 export const FALLBACK_PROVIDERS: ProviderInfo[] = [
@@ -174,6 +176,7 @@ export const FALLBACK_SETTINGS: AppSettings = {
   custom_providers: [],
   custom_api_providers: [],
   custom_browser_providers: [],
+  workspace_isolation: 'auto',
 };
 
 export function isTauriRuntime(): boolean {
@@ -315,6 +318,7 @@ export const tauriApi = {
       custom_providers: loaded.custom_providers ?? [],
       custom_api_providers: loaded.custom_api_providers ?? [],
       custom_browser_providers: loaded.custom_browser_providers ?? [],
+      workspace_isolation: loaded.workspace_isolation ?? 'auto',
     };
   },
 
@@ -406,6 +410,7 @@ export const tauriApi = {
     directTarget: string | null;
     skills: string[];
     sshHostId: string | null;
+    isolationMode?: WorkspaceIsolationMode | null;
   }): Promise<RouteAndSpawnResult> {
     return callCommand<RouteAndSpawnResult>('route_and_spawn', {
       prompt: params.prompt,
@@ -414,6 +419,7 @@ export const tauriApi = {
       directTarget: params.directTarget,
       skills: params.skills,
       sshHostId: params.sshHostId,
+      isolationMode: params.isolationMode ?? null,
     });
   },
 
@@ -439,6 +445,23 @@ export const tauriApi = {
 
   killTab(tabId: string): Promise<void> {
     return callCommand<void>('kill_tab', { tabId });
+  },
+
+  getTabWorktreeDiff(tabId: string): Promise<WorktreeDiffSummary> {
+    return callCommand<WorktreeDiffSummary>('get_tab_worktree_diff', {
+      tabId,
+    });
+  },
+
+  mergeTabWorktree(tabId: string): Promise<string> {
+    return callCommand<string>('merge_tab_worktree', { tabId });
+  },
+
+  cleanupTabWorktree(tabId: string, deleteBranch = true): Promise<TabInfo> {
+    return callCommand<TabInfo>('cleanup_tab_worktree', {
+      tabId,
+      deleteBranch,
+    });
   },
 
   // Account Profiles
@@ -610,6 +633,7 @@ export const tauriApi = {
     directTarget: string | null;
     skills: string[];
     sshHostId: string | null;
+    isolationMode?: WorkspaceIsolationMode | null;
   }): Promise<VoiceRouteResponse> {
     return callCommand<VoiceRouteResponse>('voice_stop_and_route', {
       workdir: params.workdir,
@@ -617,6 +641,7 @@ export const tauriApi = {
       directTarget: params.directTarget,
       skills: params.skills,
       sshHostId: params.sshHostId,
+      isolationMode: params.isolationMode ?? null,
     });
   },
 

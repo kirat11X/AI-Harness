@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cleanup-tab-worktree"
+description = "Enables the cleanup_tab_worktree command without any pre-configured scope."
+commands.allow = ["cleanup_tab_worktree"]
+
+[[permission]]
+identifier = "deny-cleanup-tab-worktree"
+description = "Denies the cleanup_tab_worktree command without any pre-configured scope."
+commands.deny = ["cleanup_tab_worktree"]

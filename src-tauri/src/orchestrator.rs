@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -42,6 +42,9 @@ use crate::core::vault::{
 use crate::core::voice::{
     download_voice_model, voice_model_catalog, VoiceModelCatalogItem, VoiceService,
 };
+use crate::core::worktree::{
+    GitWorktreeManager, WorkspaceIsolationMode, WorkspaceIsolator, WorktreeDiffSummary,
+};
 use crate::core::{EventSink, ExecutionTarget, LimitReachedEvent, TabStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +84,12 @@ pub struct TabInfo {
     pub created_at: String,
     #[serde(default)]
     pub pipeline_run_id: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_repo_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +268,7 @@ pub struct Orchestrator {
     scanner: Arc<dyn SkillSecurityScanner>,
     pipeline: Arc<PipelineEngine>,
     stream_hub: Arc<TabStreamHub>,
+    worktree: Arc<dyn WorkspaceIsolator>,
 }
 
 fn warm_secret_store_from_settings(store: &dyn SecretStore, settings: &AppSettings) {
@@ -436,6 +446,7 @@ impl Orchestrator {
         let scanner: Arc<dyn SkillSecurityScanner> = Arc::new(StaticSkillScanner::new());
         let pipeline = Arc::new(PipelineEngine::new(telemetry_store, Arc::clone(&redactor)));
         let stream_hub = Arc::new(TabStreamHub::new());
+        let worktree: Arc<dyn WorkspaceIsolator> = Arc::new(GitWorktreeManager::new());
 
         let orch = Self {
             runners: RwLock::new(HashMap::new()),
@@ -458,6 +469,7 @@ impl Orchestrator {
             scanner,
             pipeline,
             stream_hub,
+            worktree,
         };
 
         for cfg in default_cli_providers() {
@@ -1115,6 +1127,29 @@ impl Orchestrator {
         direct_target: Option<String>,
         explicit_skills: Vec<String>,
     ) -> Result<RouteAndSpawnResult> {
+        self.route_and_spawn_with_isolation(
+            prompt,
+            workdir,
+            ssh_host_id,
+            use_router,
+            direct_target,
+            explicit_skills,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn route_and_spawn_with_isolation(
+        &self,
+        prompt: &str,
+        workdir: PathBuf,
+        ssh_host_id: Option<String>,
+        use_router: bool,
+        direct_target: Option<String>,
+        explicit_skills: Vec<String>,
+        isolation_mode: Option<WorkspaceIsolationMode>,
+    ) -> Result<RouteAndSpawnResult> {
         self.route_and_spawn_with_trigger(
             "prompt",
             prompt,
@@ -1123,6 +1158,7 @@ impl Orchestrator {
             use_router,
             direct_target,
             explicit_skills,
+            isolation_mode,
         )
         .await
     }
@@ -1137,6 +1173,7 @@ impl Orchestrator {
         use_router: bool,
         direct_target: Option<String>,
         explicit_skills: Vec<String>,
+        isolation_mode: Option<WorkspaceIsolationMode>,
     ) -> Result<RouteAndSpawnResult> {
         let settings = self.get_settings();
         let workdir_preview = match ssh_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1342,21 +1379,15 @@ impl Orchestrator {
             );
         }
 
+        let effective_isolation = isolation_mode.unwrap_or(settings.workspace_isolation);
         let _ = self.pipeline.start_stage(
             &run_id,
             StageId::WorkspaceIsolation,
-            Some("Resolving targets"),
-            serde_json::json!({ "targets": isolated_targets }),
-        );
-        let target_pill = isolated_targets
-            .first()
-            .cloned()
-            .unwrap_or_else(|| default_target.display_location());
-        let _ = self.pipeline.complete_stage(
-            &run_id,
-            StageId::WorkspaceIsolation,
-            Some(&target_pill),
-            serde_json::json!({ "targets": isolated_targets }),
+            Some("Preparing targets"),
+            serde_json::json!({
+                "targets": isolated_targets,
+                "isolation_mode": effective_isolation,
+            }),
         );
 
         let _ = self.pipeline.start_stage(
@@ -1366,7 +1397,8 @@ impl Orchestrator {
             serde_json::json!({ "task_count": resolved_plans.len() }),
         );
 
-        let mut spawned_tabs = Vec::with_capacity(resolved_plans.len());
+        let plan_count = resolved_plans.len();
+        let mut spawned_tabs = Vec::with_capacity(plan_count);
         for (resolved_target, verbatim_prompt, exec_target, ssh_host_label, merged_skills) in
             resolved_plans
         {
@@ -1379,6 +1411,7 @@ impl Orchestrator {
                     merged_skills,
                     None,
                     Some(run_id.clone()),
+                    isolation_mode,
                 )
                 .await
             {
@@ -1403,6 +1436,36 @@ impl Orchestrator {
                     return Err(err);
                 }
             }
+        }
+
+        if plan_count > 1 {
+            let worktree_count = spawned_tabs
+                .iter()
+                .filter(|t| t.worktree_path.is_some())
+                .count();
+            let branches: Vec<&str> = spawned_tabs
+                .iter()
+                .filter_map(|t| t.worktree_branch.as_deref())
+                .collect();
+            let summary_pill = if worktree_count > 0 {
+                format!("{plan_count} tabs · {worktree_count} worktree(s)")
+            } else {
+                isolated_targets
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| default_target.display_location())
+            };
+            let _ = self.pipeline.complete_stage(
+                &run_id,
+                StageId::WorkspaceIsolation,
+                Some(&summary_pill),
+                serde_json::json!({
+                    "targets": isolated_targets,
+                    "isolation_mode": effective_isolation,
+                    "worktree_count": worktree_count,
+                    "worktree_branches": branches,
+                }),
+            );
         }
 
         if !all_skills.is_empty() {
@@ -1635,6 +1698,130 @@ impl Orchestrator {
         }
     }
 
+    pub async fn get_tab_worktree_diff(&self, tab_id: &str) -> Result<WorktreeDiffSummary> {
+        let worktree_path = {
+            let guard = self
+                .tabs
+                .read()
+                .map_err(|e| anyhow!("tabs lock poisoned: {e}"))?;
+            let tab = guard
+                .get(tab_id)
+                .ok_or_else(|| anyhow!("Tab not found: {tab_id}"))?;
+            tab.info
+                .worktree_path
+                .clone()
+                .ok_or_else(|| anyhow!("Tab '{tab_id}' does not have an isolated Git worktree"))?
+        };
+        let isolator = Arc::clone(&self.worktree);
+        tokio::task::spawn_blocking(move || isolator.diff_stat(Path::new(&worktree_path)))
+            .await
+            .map_err(|e| anyhow!("Worktree diff task failed: {e}"))?
+    }
+
+    pub async fn merge_tab_worktree(&self, tab_id: &str) -> Result<String> {
+        let (repo_root, worktree_path, branch_name) = {
+            let guard = self
+                .tabs
+                .read()
+                .map_err(|e| anyhow!("tabs lock poisoned: {e}"))?;
+            let tab = guard
+                .get(tab_id)
+                .ok_or_else(|| anyhow!("Tab not found: {tab_id}"))?;
+            let repo_root = tab
+                .info
+                .worktree_repo_root
+                .clone()
+                .ok_or_else(|| anyhow!("Tab '{tab_id}' has no worktree repository root"))?;
+            let worktree_path = tab
+                .info
+                .worktree_path
+                .clone()
+                .ok_or_else(|| anyhow!("Tab '{tab_id}' has no isolated worktree"))?;
+            let branch_name = tab
+                .info
+                .worktree_branch
+                .clone()
+                .ok_or_else(|| anyhow!("Tab '{tab_id}' has no worktree branch"))?;
+            (repo_root, worktree_path, branch_name)
+        };
+        let isolator = Arc::clone(&self.worktree);
+        tokio::task::spawn_blocking(move || {
+            let wt_path = Path::new(&worktree_path);
+            let _ = GitWorktreeManager::commit_worktree_changes_if_dirty(
+                wt_path,
+                &format!("harness: snapshot {branch_name} before merge"),
+            )?;
+            isolator.merge_into_base(Path::new(&repo_root), &branch_name)
+        })
+        .await
+        .map_err(|e| anyhow!("Worktree merge task failed: {e}"))?
+    }
+
+    pub async fn cleanup_tab_worktree(&self, tab_id: &str, delete_branch: bool) -> Result<TabInfo> {
+        let (repo_root, worktree_path, branch_name, status) = {
+            let guard = self
+                .tabs
+                .read()
+                .map_err(|e| anyhow!("tabs lock poisoned: {e}"))?;
+            let tab = guard
+                .get(tab_id)
+                .ok_or_else(|| anyhow!("Tab not found: {tab_id}"))?;
+            let repo_root = tab
+                .info
+                .worktree_repo_root
+                .clone()
+                .ok_or_else(|| anyhow!("Tab '{tab_id}' has no worktree repository root"))?;
+            let worktree_path = tab
+                .info
+                .worktree_path
+                .clone()
+                .ok_or_else(|| anyhow!("Tab '{tab_id}' has no isolated worktree"))?;
+            (
+                repo_root,
+                worktree_path,
+                tab.info.worktree_branch.clone(),
+                tab.info.status,
+            )
+        };
+
+        if status != TabStatus::Exited {
+            if let Ok(runner) = self.runner_for_tab(tab_id) {
+                let _ = runner.kill(tab_id).await;
+            }
+            if let Ok(mut guard) = self.tabs.write() {
+                if let Some(tab) = guard.get_mut(tab_id) {
+                    tab.info.status = TabStatus::Exited;
+                }
+            }
+            let _ = self.pipeline.update_session_status(tab_id, TabStatus::Exited);
+            self.event_sink.emit_tab_status(tab_id, TabStatus::Exited);
+        }
+
+        let isolator = Arc::clone(&self.worktree);
+        tokio::task::spawn_blocking(move || {
+            isolator.cleanup_worktree(
+                Path::new(&repo_root),
+                Path::new(&worktree_path),
+                branch_name.as_deref(),
+                delete_branch,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("Worktree cleanup task failed: {e}"))??;
+
+        let mut guard = self
+            .tabs
+            .write()
+            .map_err(|e| anyhow!("tabs lock poisoned: {e}"))?;
+        let tab = guard
+            .get_mut(tab_id)
+            .ok_or_else(|| anyhow!("Tab not found: {tab_id}"))?;
+        tab.info.worktree_path = None;
+        tab.info.worktree_branch = None;
+        tab.info.worktree_repo_root = None;
+        Ok(tab.info.clone())
+    }
+
     pub async fn switch_tab_account(
         &self,
         tab_id: &str,
@@ -1720,14 +1907,25 @@ impl Orchestrator {
             );
         }
 
+        let failover_workdir = old_tab
+            .info
+            .worktree_repo_root
+            .as_deref()
+            .filter(|_| old_tab.info.worktree_path.is_some())
+            .map(|root| ExecutionTarget::Local {
+                workdir: PathBuf::from(root),
+            })
+            .unwrap_or(old_tab.execution_target);
+
         self.spawn_single_tab_internal(
             &old_tab.info.target_id,
             old_tab.prompt,
-            old_tab.execution_target,
+            failover_workdir,
             old_tab.info.ssh_host_label,
             old_tab.info.skills,
             Some(next_profile),
             old_tab.info.pipeline_run_id,
+            None,
         )
         .await
     }
@@ -2363,6 +2561,7 @@ impl Orchestrator {
         use_router: bool,
         direct_target: Option<String>,
         explicit_skills: Vec<String>,
+        isolation_mode: Option<WorkspaceIsolationMode>,
     ) -> Result<(String, RouteAndSpawnResult)> {
         let transcript = self.voice_stop_and_transcribe().await?;
         let result = self
@@ -2374,6 +2573,7 @@ impl Orchestrator {
                 use_router,
                 direct_target,
                 explicit_skills,
+                isolation_mode,
             )
             .await?;
         Ok((transcript, result))
@@ -2414,6 +2614,47 @@ impl Orchestrator {
         self.get_runner(&target_id)
     }
 
+    fn count_active_local_cli_tabs_in_repo(&self, target_workdir: &Path) -> usize {
+        let target_canon = std::fs::canonicalize(target_workdir)
+            .unwrap_or_else(|_| target_workdir.to_path_buf());
+        let target_repo_root = GitWorktreeManager::resolve_git_repo_with_head(target_workdir)
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+
+        let Ok(guard) = self.tabs.read() else {
+            return 0;
+        };
+        guard
+            .values()
+            .filter(|tab| {
+                tab.info.kind == RunnerKind::Cli && tab.info.status != TabStatus::Exited
+            })
+            .filter(|tab| match &tab.execution_target {
+                ExecutionTarget::Local { workdir: tab_wd } => {
+                    if let Some(ref target_root) = target_repo_root {
+                        let tab_repo_root = tab
+                            .info
+                            .worktree_repo_root
+                            .as_deref()
+                            .map(|r| {
+                                std::fs::canonicalize(r).unwrap_or_else(|_| PathBuf::from(r))
+                            })
+                            .or_else(|| {
+                                GitWorktreeManager::resolve_git_repo_with_head(tab_wd)
+                                    .map(|r| std::fs::canonicalize(&r).unwrap_or(r))
+                            });
+                        if tab_repo_root.as_ref() == Some(target_root) {
+                            return true;
+                        }
+                    }
+                    let tab_canon =
+                        std::fs::canonicalize(tab_wd).unwrap_or_else(|_| tab_wd.clone());
+                    tab_canon == target_canon
+                }
+                ExecutionTarget::SshRemote { .. } => false,
+            })
+            .count()
+    }
+
     async fn spawn_single_tab(
         &self,
         target_id: &str,
@@ -2431,6 +2672,7 @@ impl Orchestrator {
             skills,
             override_profile,
             None,
+            None,
         )
         .await
     }
@@ -2445,18 +2687,116 @@ impl Orchestrator {
         skills: Vec<String>,
         override_profile: Option<AccountProfile>,
         pipeline_run_id: Option<String>,
+        isolation_mode_override: Option<WorkspaceIsolationMode>,
     ) -> Result<TabInfo> {
         let runner = self.get_runner(target_id)?;
+        let tab_id = format!("tab-{}", Uuid::new_v4());
+        let isolation_mode =
+            isolation_mode_override.unwrap_or_else(|| self.get_settings().workspace_isolation);
+
+        let (effective_target, worktree_path, worktree_branch, worktree_repo_root) =
+            match (runner.kind(), &execution_target) {
+                (RunnerKind::Cli, ExecutionTarget::Local { workdir }) => {
+                    let active_count = self.count_active_local_cli_tabs_in_repo(workdir);
+                    let isolator = Arc::clone(&self.worktree);
+                    let workdir_owned = workdir.clone();
+                    let provider_id = runner.id().to_string();
+                    let tab_id_clone = tab_id.clone();
+                    let prep_res = tokio::task::spawn_blocking(move || {
+                        isolator.prepare_workspace(
+                            &workdir_owned,
+                            isolation_mode,
+                            active_count,
+                            &provider_id,
+                            &tab_id_clone,
+                        )
+                    })
+                    .await
+                    .map_err(|e| anyhow!("Workspace isolation task failed: {e}"))?;
+
+                    let prepared = match prep_res {
+                        Ok(p) => p,
+                        Err(err) => {
+                            if let Some(ref run_id) = pipeline_run_id {
+                                let msg = format!("{err:#}");
+                                let _ = self.pipeline.fail_stage(
+                                    run_id,
+                                    StageId::WorkspaceIsolation,
+                                    Some("Worktree failed"),
+                                    serde_json::json!({ "error": msg }),
+                                );
+                            }
+                            return Err(err);
+                        }
+                    };
+
+                    let wt_path = prepared
+                        .worktree
+                        .as_ref()
+                        .map(|w| w.worktree_path.to_string_lossy().into_owned());
+                    let wt_branch = prepared.worktree.as_ref().map(|w| w.branch_name.clone());
+                    let wt_repo_root = prepared
+                        .worktree
+                        .as_ref()
+                        .map(|w| w.repo_root.to_string_lossy().into_owned());
+                    let target = ExecutionTarget::Local {
+                        workdir: prepared.effective_workdir.clone(),
+                    };
+
+                    if let Some(ref run_id) = pipeline_run_id {
+                        let summary_pill = if let Some(ref br) = wt_branch {
+                            format!("Worktree · {br}")
+                        } else if prepared.non_git_fallback {
+                            "Shared (non-git)".to_string()
+                        } else {
+                            target.display_location()
+                        };
+                        let _ = self.pipeline.complete_stage(
+                            run_id,
+                            StageId::WorkspaceIsolation,
+                            Some(&summary_pill),
+                            serde_json::json!({
+                                "tab_id": tab_id,
+                                "isolation_mode": isolation_mode,
+                                "active_local_cli_count_in_repo": active_count,
+                                "effective_workdir": prepared.effective_workdir,
+                                "worktree_path": wt_path,
+                                "worktree_branch": wt_branch,
+                                "worktree_repo_root": wt_repo_root,
+                                "non_git_fallback": prepared.non_git_fallback,
+                            }),
+                        );
+                    }
+
+                    (target, wt_path, wt_branch, wt_repo_root)
+                }
+                _ => {
+                    if let Some(ref run_id) = pipeline_run_id {
+                        let loc = execution_target.display_location();
+                        let _ = self.pipeline.complete_stage(
+                            run_id,
+                            StageId::WorkspaceIsolation,
+                            Some(&loc),
+                            serde_json::json!({
+                                "tab_id": tab_id,
+                                "target": loc,
+                                "isolated_worktree": false,
+                            }),
+                        );
+                    }
+                    (execution_target, None, None, None)
+                }
+            };
 
         let injected_skills = if !skills.is_empty() {
             match runner.kind() {
                 RunnerKind::Cli => self
                     .vault
-                    .inject_into_target(&skills, &execution_target)
+                    .inject_into_target(&skills, &effective_target)
                     .with_context(|| {
                         format!(
                             "Failed to inject vault skills into '{}'",
-                            execution_target.display_location()
+                            effective_target.display_location()
                         )
                     })?
                     .into_iter()
@@ -2464,11 +2804,11 @@ impl Orchestrator {
                     .collect(),
                 RunnerKind::Api => self
                     .vault
-                    .inject_into_target(&skills, &execution_target)
+                    .inject_into_target(&skills, &effective_target)
                     .with_context(|| {
                         format!(
                             "Failed to inject vault skills into '{}'",
-                            execution_target.display_location()
+                            effective_target.display_location()
                         )
                     })?
                     .into_iter()
@@ -2493,7 +2833,6 @@ impl Orchestrator {
             guard.get(&chosen.id).unwrap_or(chosen)
         };
 
-        let tab_id = format!("tab-{}", Uuid::new_v4());
         let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
         let initial_info = TabInfo {
             tab_id: tab_id.clone(),
@@ -2503,13 +2842,16 @@ impl Orchestrator {
             kind: runner.kind(),
             profile_id: profile.id.clone(),
             profile_label: profile.label.clone(),
-            workdir: execution_target.display_location(),
-            execution_target: execution_target.clone(),
+            workdir: effective_target.display_location(),
+            execution_target: effective_target.clone(),
             ssh_host_label,
             skills,
             status: TabStatus::Starting,
             created_at,
             pipeline_run_id,
+            worktree_path,
+            worktree_branch,
+            worktree_repo_root,
         };
 
         {
@@ -2522,7 +2864,7 @@ impl Orchestrator {
                 InternalTab {
                     info: initial_info.clone(),
                     prompt: verbatim_prompt.clone(),
-                    execution_target: execution_target.clone(),
+                    execution_target: effective_target.clone(),
                 },
             );
         }
@@ -2530,7 +2872,7 @@ impl Orchestrator {
         let payload = TaskPayload {
             tab_id: tab_id.clone(),
             prompt: verbatim_prompt,
-            target: execution_target,
+            target: effective_target,
             profile,
             injected_skills,
         };
@@ -2556,7 +2898,7 @@ impl Orchestrator {
             &current_info.provider_id,
             &current_info.profile_id,
             &current_info.workdir,
-            None,
+            current_info.worktree_path.as_deref(),
             current_info.status,
             &current_info.created_at,
         );
@@ -3804,5 +4146,138 @@ mod tests {
             text.contains("pipeline_pty_ok"),
             "expected PTY scrollback replay via TabStreamHub, got: {text:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn orchestrator_auto_worktree_isolates_parallel_local_cli_tabs_and_merges_cleans_up() {
+        let base = tempdir().unwrap();
+        let settings_store = SettingsStore::new(base.path().to_path_buf()).unwrap();
+        let profiles = ProfileManager::new(base.path().join("profiles")).unwrap();
+        let vault = Arc::new(SkillVault::new(base.path().join("vault")).unwrap());
+        let repo = base.path().join("git-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git_run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_run(&["init"]);
+        git_run(&["config", "user.name", "Harness Test"]);
+        git_run(&["config", "user.email", "test@harness.local"]);
+        std::fs::write(repo.join("app.txt"), "v1\n").unwrap();
+        git_run(&["add", "app.txt"]);
+        git_run(&["commit", "-m", "init"]);
+
+        let orch = Orchestrator::with_custom_router(
+            settings_store,
+            AppSettings::default(),
+            profiles,
+            Arc::new(MockRouter { routes: Vec::new() }),
+            None,
+            vault,
+            Arc::new(VoiceService::from_settings(Default::default())),
+            Arc::new(MockBrowserHost::default()),
+            Arc::new(RecordingSink::default()),
+        );
+
+        #[cfg(windows)]
+        let sleep_cmd = (
+            "cmd.exe".to_string(),
+            vec!["/C".to_string(), "ping -n 10 127.0.0.1 > nul".to_string()],
+        );
+        #[cfg(not(windows))]
+        let sleep_cmd = (
+            "sh".to_string(),
+            vec!["-c".to_string(), "sleep 10".to_string()],
+        );
+
+        orch.register_cli_provider(ProviderConfig {
+            id: "alpha".to_string(),
+            display_name: "Alpha CLI".to_string(),
+            binary: sleep_cmd.0.clone(),
+            default_args: sleep_cmd.1.clone(),
+            env_config_key: "ALPHA_HOME".to_string(),
+            prompt_delivery: crate::core::runner::InitialPromptDelivery::PtyStdin,
+            prompt_flag: None,
+        });
+        orch.register_cli_provider(ProviderConfig {
+            id: "beta".to_string(),
+            display_name: "Beta CLI".to_string(),
+            binary: sleep_cmd.0,
+            default_args: sleep_cmd.1,
+            env_config_key: "BETA_HOME".to_string(),
+            prompt_delivery: crate::core::runner::InitialPromptDelivery::PtyStdin,
+            prompt_flag: None,
+        });
+
+        // First local CLI tab in Auto mode shares the repo root.
+        let r1 = orch
+            .route_and_spawn_with_isolation(
+                "task one",
+                repo.clone(),
+                None,
+                false,
+                Some("cli:alpha".to_string()),
+                Vec::new(),
+                Some(WorkspaceIsolationMode::Auto),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.tabs.len(), 1);
+        assert!(r1.tabs[0].worktree_path.is_none());
+        assert_eq!(r1.tabs[0].workdir, repo.to_string_lossy());
+
+        // Second concurrent local CLI tab in Auto mode gets an isolated worktree.
+        let r2 = orch
+            .route_and_spawn_with_isolation(
+                "task two",
+                repo.clone(),
+                None,
+                false,
+                Some("cli:beta".to_string()),
+                Vec::new(),
+                Some(WorkspaceIsolationMode::Auto),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.tabs.len(), 1);
+        let tab2 = &r2.tabs[0];
+        let wt_path = PathBuf::from(tab2.worktree_path.as_ref().expect("tab2 worktree_path"));
+        assert!(wt_path.is_dir());
+        assert!(tab2
+            .worktree_branch
+            .as_deref()
+            .unwrap()
+            .starts_with("harness/beta-"));
+
+        // Edit file inside tab2's worktree, verify diff, merge back, and clean up.
+        std::fs::write(wt_path.join("app.txt"), "v2 from beta worktree\n").unwrap();
+        let diff = orch.get_tab_worktree_diff(&tab2.tab_id).await.unwrap();
+        assert_eq!(diff.changed_files, 1);
+        assert!(diff.status_porcelain.contains("app.txt"));
+
+        let merge_summary = orch.merge_tab_worktree(&tab2.tab_id).await.unwrap();
+        assert!(!merge_summary.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("app.txt")).unwrap(),
+            "v2 from beta worktree\n"
+        );
+
+        let cleaned_tab = orch.cleanup_tab_worktree(&tab2.tab_id, true).await.unwrap();
+        assert!(cleaned_tab.worktree_path.is_none());
+        assert!(cleaned_tab.worktree_branch.is_none());
+        assert!(!wt_path.exists());
+
+        orch.kill_all_tabs().await;
     }
 }

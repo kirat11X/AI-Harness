@@ -31,6 +31,7 @@ use crate::core::vault::{
     GitHubBulkImportResponse, GitHubVaultSource, SkillVault, VaultItem, VaultItemMeta, VaultKind,
 };
 use crate::core::voice::{pcm_rms, VoiceModelCatalogItem};
+use crate::core::worktree::{WorkspaceIsolationMode, WorktreeDiffSummary};
 use crate::core::{EventSink, LimitReachedEvent, TabStatus};
 use crate::orchestrator::{
     Orchestrator, ProviderInfo, RouteAndSpawnResult, SshTestResult, StagedIngestReport,
@@ -1090,15 +1091,17 @@ async fn route_and_spawn(
     use_router: bool,
     direct_target: Option<String>,
     skills: Vec<String>,
+    isolation_mode: Option<WorkspaceIsolationMode>,
 ) -> Result<RouteAndSpawnResult, String> {
     let result = orch
-        .route_and_spawn(
+        .route_and_spawn_with_isolation(
             &prompt,
             std::path::PathBuf::from(workdir),
             ssh_host_id,
             use_router,
             direct_target,
             skills,
+            isolation_mode,
         )
         .await
         .map_err(err_str)?;
@@ -1146,6 +1149,33 @@ async fn resize_tab(
 #[tauri::command]
 async fn kill_tab(orch: State<'_, Orchestrator>, tab_id: String) -> Result<(), String> {
     orch.kill_tab(&tab_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_tab_worktree_diff(
+    orch: State<'_, Orchestrator>,
+    tab_id: String,
+) -> Result<WorktreeDiffSummary, String> {
+    orch.get_tab_worktree_diff(&tab_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn merge_tab_worktree(
+    orch: State<'_, Orchestrator>,
+    tab_id: String,
+) -> Result<String, String> {
+    orch.merge_tab_worktree(&tab_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn cleanup_tab_worktree(
+    orch: State<'_, Orchestrator>,
+    tab_id: String,
+    delete_branch: Option<bool>,
+) -> Result<TabInfo, String> {
+    orch.cleanup_tab_worktree(&tab_id, delete_branch.unwrap_or(true))
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1369,6 +1399,7 @@ async fn voice_stop_and_transcribe(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn voice_stop_and_route(
     app: AppHandle,
     orch: State<'_, Orchestrator>,
@@ -1377,6 +1408,7 @@ async fn voice_stop_and_route(
     use_router: bool,
     direct_target: Option<String>,
     skills: Vec<String>,
+    isolation_mode: Option<WorkspaceIsolationMode>,
 ) -> Result<VoiceRouteResponse, String> {
     stop_live_voice_stream(&app);
     let (transcript, routed) = orch
@@ -1386,6 +1418,7 @@ async fn voice_stop_and_route(
             use_router,
             direct_target,
             skills,
+            isolation_mode,
         )
         .await
         .map_err(err_str)?;
@@ -1621,6 +1654,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let settings_store = SettingsStore::default_location()?;
             let settings = settings_store.load()?;
@@ -1673,6 +1707,9 @@ pub fn run() {
             write_tab_input,
             resize_tab,
             kill_tab,
+            get_tab_worktree_diff,
+            merge_tab_worktree,
+            cleanup_tab_worktree,
             list_profiles,
             create_profile,
             mark_profile_ready,
@@ -1715,8 +1752,13 @@ pub fn run() {
             list_pipeline_runs,
             get_pipeline_run_detail,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AI Harness application");
+        .build(tauri::generate_context!())
+        .expect("error while building AI Harness application")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(app_handle.state::<Orchestrator>().kill_all_tabs());
+            }
+        });
 }
 
 #[cfg(test)]

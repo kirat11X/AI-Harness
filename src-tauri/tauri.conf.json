@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AI Harness",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.aiharness.workspace",
   "build": {
     "beforeDevCommand": {
@@ -43,6 +43,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "licenseFile": "../LICENSE",
     "resources": {
       "resources/onnxruntime.dll": "onnxruntime.dll",
@@ -53,5 +54,13 @@
       "icons/128x128.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE0OUVGNDc0NkZBNkU2RDcKUldUWDVxWnZkUFNlcERHV2cyYno4bjZBclFuQk13Z1FLMWdlVm9zb3JjYkx6Y3VuRCtLSitjWWUK",
+      "endpoints": [
+        "https://github.com/kirat/ai-harness/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

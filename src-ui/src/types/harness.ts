@@ -3,6 +3,19 @@ export type ProviderKind = RunnerKind;
 
 export type DispatchMode = 'router' | 'direct' | 'continue_tab';
 
+export type WorkspaceIsolationMode =
+  | 'auto'
+  | 'isolated_worktree'
+  | 'shared_dir';
+
+export interface WorktreeDiffSummary {
+  branch_name: string;
+  worktree_path: string;
+  status_porcelain: string;
+  diff_stat: string;
+  changed_files: number;
+}
+
 export interface ProviderInfo {
   id: string;
   target_id: string;
@@ -51,6 +64,9 @@ export interface TabInfo {
   status: TabStatus;
   created_at: string;
   pipeline_run_id?: string | null;
+  worktree_path?: string | null;
+  worktree_branch?: string | null;
+  worktree_repo_root?: string | null;
 }
 
 export interface RouteAndSpawnResult {
@@ -217,6 +233,7 @@ export interface AppSettings {
   custom_providers: ProviderConfig[];
   custom_api_providers: ApiProviderConfig[];
   custom_browser_providers: BrowserProviderConfig[];
+  workspace_isolation?: WorkspaceIsolationMode;
 }
 
 export interface SshTestResult {

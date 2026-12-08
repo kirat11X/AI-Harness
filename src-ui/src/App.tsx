@@ -38,6 +38,7 @@ import {
   type VaultKind,
   type VoiceHistoryEntry,
   type VoiceStatusInfo,
+  type WorkspaceIsolationMode,
 } from './types/harness';
 
 const WORKSPACES_STORAGE_KEY = 'ai-harness.workspaces';
@@ -95,6 +96,8 @@ export const App: React.FC = () => {
   const [directTarget, setDirectTarget] = useState('cli:claude');
   const [continueTabId, setContinueTabId] = useState<string | null>(null);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [isolationMode, setIsolationMode] =
+    useState<WorkspaceIsolationMode>('auto');
   const [dispatching, setDispatching] = useState(false);
   const [spawnNotice, setSpawnNotice] = useState<{
     message: string;
@@ -265,6 +268,7 @@ export const App: React.FC = () => {
       });
 
       setSettings(loadedSettings);
+      setIsolationMode(loadedSettings.workspace_isolation ?? 'auto');
 
       const resolvedProviders =
         loadedProviders.length > 0 ? loadedProviders : FALLBACK_PROVIDERS;
@@ -281,7 +285,7 @@ export const App: React.FC = () => {
         setActiveTabId((prev) => prev ?? loadedTabs[0].tab_id);
         for (const t of loadedTabs) {
           if (t.execution_target?.kind !== 'ssh_remote') {
-            ensureWorkspacePresent(t.workdir);
+            ensureWorkspacePresent(t.worktree_repo_root ?? t.workdir);
           }
         }
       }
@@ -353,7 +357,7 @@ export const App: React.FC = () => {
       const u1 = await tauriApi.onTabCreated((tab) => {
         if (!active) return;
         if (tab.execution_target?.kind !== 'ssh_remote') {
-          ensureWorkspacePresent(tab.workdir);
+          ensureWorkspacePresent(tab.worktree_repo_root ?? tab.workdir);
         }
         setTabs((prev) => {
           const exists = prev.some((t) => t.tab_id === tab.tab_id);
@@ -502,7 +506,9 @@ export const App: React.FC = () => {
         setActiveView('workspace');
         for (const spawned of tabsSpawned) {
           if (spawned.execution_target?.kind !== 'ssh_remote') {
-            ensureWorkspacePresent(spawned.workdir);
+            ensureWorkspacePresent(
+              spawned.worktree_repo_root ?? spawned.workdir
+            );
           }
         }
       }
@@ -556,6 +562,7 @@ export const App: React.FC = () => {
           directTarget: useRouterMode ? null : directTarget,
           skills: selectedSkills,
           sshHostId: activeSshHostId,
+          isolationMode,
         });
 
         applySpawnResult(result.tabs, result.note, result.used_fallback);
@@ -724,6 +731,7 @@ export const App: React.FC = () => {
           directTarget: useRouterMode ? null : directTarget,
           skills: selectedSkills,
           sshHostId: activeSshHostId,
+          isolationMode,
         });
         setVoiceStatus((prev) => ({ ...prev, recording: false }));
         if (promptBaseBeforeVoiceRef.current !== null) {
@@ -1028,7 +1036,7 @@ export const App: React.FC = () => {
             setActiveSshHostId(selected.execution_target.host_id);
           } else if (selected?.workdir) {
             setActiveSshHostId(null);
-            setActiveWorkdir(selected.workdir);
+            setActiveWorkdir(selected.worktree_repo_root ?? selected.workdir);
           }
         }}
         onNewTab={() => {
@@ -1114,6 +1122,8 @@ export const App: React.FC = () => {
           onOpenQuickAddApi={() => setQuickApiOpen(true)}
           onOpenGitHubIngest={handleOpenGitHubIngest}
           onVoicePushToTalk={handleVoicePushToTalk}
+          isolationMode={isolationMode}
+          onIsolationModeChange={setIsolationMode}
           tauriAvailable={tauriAvailable}
         />
 
@@ -1370,6 +1380,13 @@ export const App: React.FC = () => {
                 onOpenBrowserLogin={handleOpenBrowserLogin}
                 onSaveResearchToVault={handleSaveResearch}
                 onContinueInCommandBar={handleContinueInCommandBar}
+                onTabUpdated={(updatedTab) => {
+                  setTabs((prev) =>
+                    prev.map((t) =>
+                      t.tab_id === updatedTab.tab_id ? updatedTab : t
+                    )
+                  );
+                }}
               />
             ))
           )}

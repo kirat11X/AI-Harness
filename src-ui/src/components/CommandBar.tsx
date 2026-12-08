@@ -9,6 +9,7 @@ import {
   Eye,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   Mic,
   Plus,
   Send,
@@ -30,6 +31,7 @@ import {
   type TabInfo,
   type VaultItemMeta,
   type VoiceStatusInfo,
+  type WorkspaceIsolationMode,
 } from '../types/harness';
 
 interface CommandBarProps {
@@ -74,6 +76,8 @@ interface CommandBarProps {
   onOpenQuickAddApi: () => void;
   onOpenGitHubIngest: (initialUrl?: string) => void;
   onVoicePushToTalk: () => Promise<void>;
+  isolationMode: WorkspaceIsolationMode;
+  onIsolationModeChange: (mode: WorkspaceIsolationMode) => void;
   tauriAvailable: boolean;
 }
 
@@ -119,6 +123,8 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onOpenQuickAddApi,
   onOpenGitHubIngest,
   onVoicePushToTalk,
+  isolationMode,
+  onIsolationModeChange,
   tauriAvailable,
 }) => {
   const [skillMenuOpen, setSkillMenuOpen] = useState(false);
@@ -436,12 +442,41 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           </div>
         </div>
 
-        {/* Right Info: Active Execution Target Selector & Browser Preview Badge */}
+        {/* Right Info: Worktree Isolation Selector, Execution Target Selector & Browser Preview Badge */}
         <div className="flex items-center gap-2 min-w-0">
           {!tauriAvailable && (
             <span className="px-2 py-0.5 rounded bg-[#f59e0b]/15 border border-[#f59e0b]/40 text-[11px] text-[#fbbf24]">
               Browser Preview (IPC Offline)
             </span>
+          )}
+
+          {!isContinuingTab && !activeSshHost && (
+            <div
+              className="inline-flex items-center rounded-md bg-[#0d0f12] border border-[#232730] p-0.5"
+              title="Git worktree isolation for local CLI agents: Auto isolates parallel runs in the same repo, Isolated always creates a worktree, Shared runs in the repo root"
+            >
+              <GitBranch className="w-3 h-3 text-[#38bdf8] mx-1.5 shrink-0" />
+              {(
+                [
+                  { id: 'auto', label: 'Auto Worktree' },
+                  { id: 'isolated_worktree', label: 'Isolated' },
+                  { id: 'shared_dir', label: 'Shared' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onIsolationModeChange(opt.id)}
+                  className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                    isolationMode === opt.id
+                      ? 'bg-[#38bdf8]/20 text-[#7dd3fc] border border-[#38bdf8]/40'
+                      : 'text-[#9ca3af] hover:text-white border border-transparent'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           )}
 
           <div className="relative">

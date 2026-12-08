@@ -1,6 +1,6 @@
 [package]
 name = "ai-harness"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local-first AI Harness Workspace orchestrating official AI CLIs, persistent research tabs, lossless 3B routing, Skill/Design Vault, and local Whisper voice."
 authors = ["AI Harness"]
 edition = "2021"
@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = ["isolation"] }
 tauri = { version = "2.13", features = ["isolation"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-clipboard-manager = "2"
+tauri-plugin-updater = "2.14"
 
 portable-pty = "0.9"
 tokio = { version = "1", features = ["full"] }
@@ -58,6 +59,9 @@ moonshine-voice = ["dep:moonshine-rs"]
 tempfile = "3"
 wiremock = "0.6"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"] }
 
@@ -68,7 +72,10 @@ apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 windows-native-keyring-store = "1.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
 ] }

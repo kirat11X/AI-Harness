@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 use crate::core::runner::{ApiProviderConfig, BrowserProviderConfig, ProviderConfig};
 use crate::core::secrets::SecretStore;
+use crate::core::worktree::WorkspaceIsolationMode;
 use crate::core::{harness_home_dir, ExecutionTarget};
 
 /// Active speech-to-text transcription backend.
@@ -215,6 +216,8 @@ pub struct AppSettings {
     pub custom_api_providers: Vec<ApiProviderConfig>,
     #[serde(default)]
     pub custom_browser_providers: Vec<BrowserProviderConfig>,
+    #[serde(default)]
+    pub workspace_isolation: WorkspaceIsolationMode,
 }
 
 impl AppSettings {
@@ -467,6 +470,7 @@ mod tests {
         assert!(defaults.custom_providers.is_empty());
         assert!(defaults.custom_api_providers.is_empty());
         assert!(defaults.custom_browser_providers.is_empty());
+        assert_eq!(defaults.workspace_isolation, WorkspaceIsolationMode::Auto);
 
         let custom = AppSettings {
             models: ModelSettings {
@@ -530,6 +534,7 @@ mod tests {
                 display_name: "Grok DeepSearch".to_string(),
                 target_url: "https://grok.com/".to_string(),
             }],
+            workspace_isolation: WorkspaceIsolationMode::IsolatedWorktree,
         };
 
         store.save(&custom).expect("save custom settings");

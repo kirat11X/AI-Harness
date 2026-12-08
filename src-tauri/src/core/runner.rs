@@ -298,8 +298,181 @@ pub trait AgentRunner: Send + Sync {
     async fn kill(&self, session_id: &str) -> Result<()>;
 }
 
+struct ProcessTreeGuard {
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    #[cfg(windows)]
+    job_handle: Option<isize>,
+}
+
+impl ProcessTreeGuard {
+    fn empty() -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid: None,
+            #[cfg(windows)]
+            job_handle: None,
+        }
+    }
+
+    fn attach(child_pid: Option<u32>) -> Result<Self> {
+        let Some(pid) = child_pid else {
+            return Ok(Self::empty());
+        };
+
+        #[cfg(unix)]
+        {
+            let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
+                return Ok(Self::empty());
+            };
+            let own_pgrp = unsafe { libc::getpgrp() };
+            let own_pid = unsafe { libc::getpid() };
+            if pid_i32 <= 1 || pid_i32 == own_pgrp || pid_i32 == own_pid {
+                return Ok(Self::empty());
+            }
+            Ok(Self {
+                pgid: Some(pid_i32),
+            })
+        }
+
+        #[cfg(windows)]
+        {
+            Self::attach_windows_job(pid)
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            Ok(Self::empty())
+        }
+    }
+
+    #[cfg(windows)]
+    fn attach_windows_job(pid: u32) -> Result<Self> {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{
+            CloseHandle, SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+        };
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        if pid <= 4 {
+            return Ok(Self::empty());
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null())
+                .map_err(|e| anyhow!("CreateJobObjectW failed: {e}"))?;
+
+            if let Err(err) = SetHandleInformation(job, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) {
+                let _ = CloseHandle(job);
+                return Err(anyhow!("SetHandleInformation on job object failed: {err}"));
+            }
+
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Err(err) = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) {
+                let _ = CloseHandle(job);
+                return Err(anyhow!("SetInformationJobObject failed: {err}"));
+            }
+
+            let proc_handle = match OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {
+                Ok(h) => h,
+                Err(_) => {
+                    // Process already exited before job assignment.
+                    let _ = CloseHandle(job);
+                    return Ok(Self::empty());
+                }
+            };
+
+            if let Err(err) = AssignProcessToJobObject(job, proc_handle) {
+                let _ = TerminateProcess(proc_handle, 1);
+                let _ = CloseHandle(proc_handle);
+                let _ = CloseHandle(job);
+                return Err(anyhow!(
+                    "AssignProcessToJobObject failed for PID {pid}; terminated child: {err}"
+                ));
+            }
+
+            let _ = CloseHandle(proc_handle);
+            Ok(Self {
+                job_handle: Some(job.0 as isize),
+            })
+        }
+    }
+
+    pub fn terminate_tree(&mut self) {
+        #[cfg(unix)]
+        {
+            let Some(pgid) = self.pgid.take() else {
+                return;
+            };
+            let own_pgrp = unsafe { libc::getpgrp() };
+            let own_pid = unsafe { libc::getpid() };
+            if pgid <= 1 || pgid == own_pgrp || pgid == own_pid {
+                return;
+            }
+
+            let term_rc = unsafe { libc::killpg(pgid, libc::SIGTERM) };
+            if term_rc == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < deadline {
+                if unsafe { libc::killpg(pgid, 0) } != 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            if unsafe { libc::killpg(pgid, 0) } == 0 {
+                let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::System::JobObjects::TerminateJobObject;
+
+            let Some(raw) = self.job_handle.take() else {
+                return;
+            };
+            let job = HANDLE(raw as *mut c_void);
+            unsafe {
+                let _ = TerminateJobObject(job, 1);
+                let _ = CloseHandle(job);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.terminate_tree();
+    }
+}
+
 struct ActivePtySession {
     killer: Box<dyn ChildKiller + Send + Sync>,
+    process_tree: ProcessTreeGuard,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
 }
@@ -518,6 +691,16 @@ impl AgentRunner for CliPtyRunner {
         // Drop slave immediately so EOF propagates cleanly once the child exits.
         drop(pair.slave);
 
+        let child_pid = child.process_id();
+        let process_tree = match ProcessTreeGuard::attach(child_pid) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+
         let killer = child.clone_killer();
         let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
         let mut reader = pair.master.try_clone_reader()?;
@@ -533,6 +716,7 @@ impl AgentRunner for CliPtyRunner {
                 session_id.clone(),
                 ActivePtySession {
                     killer,
+                    process_tree,
                     writer: Arc::clone(&writer),
                     master: pair.master,
                 },
@@ -642,7 +826,8 @@ impl AgentRunner for CliPtyRunner {
                 .lock()
                 .ok()
                 .and_then(|mut guard| guard.remove(&session_id_watcher));
-            if let Some(session) = removed {
+            if let Some(mut session) = removed {
+                session.process_tree.terminate_tree();
                 drop(session.killer);
                 drop(session.writer);
                 drop(session.master);
@@ -718,6 +903,7 @@ impl AgentRunner for CliPtyRunner {
             guard.remove(session_id)
         };
         if let Some(mut session) = removed {
+            session.process_tree.terminate_tree();
             let _ = session.killer.kill();
             drop(session.killer);
             drop(session.writer);
@@ -2472,5 +2658,97 @@ mod tests {
 
         runner.kill("tab-api-vaulted").await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn is_unix_pid_alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        let stat_path = format!("/proc/{pid}/stat");
+        if let Ok(stat) = std::fs::read_to_string(stat_path) {
+            if let Some(rparen) = stat.rfind(')') {
+                let after = stat[rparen + 1..].trim_start();
+                if after.starts_with('Z') || after.starts_with('X') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_pty_runner_kill_terminates_entire_unix_process_group_including_grandchildren() {
+        let dir = tempdir().unwrap();
+        let profile_dir = dir.path().join("cli-pg-profile");
+
+        let runner = CliPtyRunner::new(ProviderConfig {
+            id: "test-pg".to_string(),
+            display_name: "Test PG".to_string(),
+            binary: "sh".to_string(),
+            default_args: vec![
+                "-c".to_string(),
+                "sleep 60 & echo GRANDCHILD_PID:$!; wait".to_string(),
+            ],
+            env_config_key: "TEST_PG_HOME".to_string(),
+            prompt_delivery: InitialPromptDelivery::PtyStdin,
+            prompt_flag: None,
+        });
+
+        let task = TaskPayload {
+            tab_id: "tab-cli-pg".to_string(),
+            prompt: String::new(),
+            target: ExecutionTarget::local(dir.path()),
+            profile: make_profile("test-pg", "TEST_PG_HOME", profile_dir),
+            injected_skills: Vec::new(),
+        };
+
+        let sink = Arc::new(RecordingEventSink::default());
+        let session_id = runner.spawn(task, sink.clone()).await.unwrap();
+
+        let mut grandchild_pid: Option<i32> = None;
+        for _ in 0..200 {
+            let collected: Vec<u8> = sink
+                .pty_output
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|(_, b)| b.iter().copied())
+                .collect();
+            let text = String::from_utf8_lossy(&collected);
+            if let Some(idx) = text.find("GRANDCHILD_PID:") {
+                let rest = &text[idx + "GRANDCHILD_PID:".len()..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(pid) = digits.parse::<i32>() {
+                    if pid > 1 {
+                        grandchild_pid = Some(pid);
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let grandchild_pid = grandchild_pid.expect("expected spawned grandchild PID in PTY output");
+        assert!(
+            is_unix_pid_alive(grandchild_pid),
+            "grandchild PID {grandchild_pid} should be alive before runner.kill()"
+        );
+
+        runner.kill(&session_id).await.unwrap();
+
+        let mut terminated = false;
+        for _ in 0..40 {
+            if !is_unix_pid_alive(grandchild_pid) {
+                terminated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            terminated,
+            "expected grandchild PID {grandchild_pid} to be terminated by ProcessTreeGuard"
+        );
     }
 }

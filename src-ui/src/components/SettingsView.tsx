@@ -24,7 +24,8 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { formatError, tauriApi } from '../lib/tauri';
+import { check, type Update } from '@tauri-apps/plugin-updater';
+import { formatError, isTauriRuntime, tauriApi } from '../lib/tauri';
 import type {
   AccountProfile,
   ApiProviderConfig,
@@ -224,6 +225,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [githubPatBusy, setGithubPatBusy] = useState(false);
   const [githubPatError, setGithubPatError] = useState<string | null>(null);
   const [githubPatNotice, setGithubPatNotice] = useState<string | null>(null);
+
+  // App Updater state
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   // Zero-return secret metadata cache (ref_id -> SecretMetadata)
   const [secretMetaByRef, setSecretMetaByRef] = useState<
@@ -653,6 +661,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setGithubPatError(formatError(err));
     } finally {
       setGithubPatBusy(false);
+    }
+  };
+
+  const handleCheckForUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateStatus(null);
+    setUpdateError(null);
+    if (!isTauriRuntime()) {
+      setCheckingUpdate(false);
+      setUpdateStatus(
+        'Auto-updater is available only inside the Tauri desktop runtime.'
+      );
+      return;
+    }
+    try {
+      const found = await check();
+      setAvailableUpdate(found);
+      if (found) {
+        setUpdateStatus(
+          `Update v${found.version} available (current v${found.currentVersion}).`
+        );
+      } else {
+        setUpdateStatus('You are running the latest version (v1.0.0).');
+      }
+    } catch (err) {
+      setUpdateError(formatError(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!availableUpdate || !isTauriRuntime()) return;
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    try {
+      let downloadedBytes = 0;
+      await availableUpdate.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          setUpdateStatus('Downloading update package…');
+        } else if (event.event === 'Progress') {
+          downloadedBytes += event.data.chunkLength;
+          setUpdateStatus(
+            `Downloading update… (${Math.round(downloadedBytes / 1024)} KB)`
+          );
+        } else if (event.event === 'Finished') {
+          setUpdateStatus('Update installed — restart AI Harness to apply.');
+        }
+      });
+    } catch (err) {
+      setUpdateError(formatError(err));
+    } finally {
+      setInstallingUpdate(false);
     }
   };
 
@@ -1565,6 +1626,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   );
                 })()}
+
+                {/* Updates (v1.0.0) */}
+                <div className="p-4 rounded-xl bg-[#13161b] border border-[#232730] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                        <Download className="w-4 h-4 text-[#38bdf8]" />
+                        Updates (v1.0.0)
+                      </h3>
+                      <p className="text-xs text-[#9ca3af] mt-0.5">
+                        Signed desktop release updates via GitHub Releases (
+                        <code className="font-mono text-[#d1d5db]">
+                          latest.json
+                        </code>
+                        ).
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingUpdate || installingUpdate}
+                        onClick={() => void handleCheckForUpdates()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1a1e26] hover:bg-[#232730] border border-[#232730] text-xs font-medium text-[#38bdf8] cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            checkingUpdate ? 'animate-spin' : ''
+                          }`}
+                        />
+                        {checkingUpdate ? 'Checking…' : 'Check for Updates'}
+                      </button>
+                      {availableUpdate && (
+                        <button
+                          type="button"
+                          disabled={installingUpdate}
+                          onClick={() => void handleInstallUpdate()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10b981] hover:bg-[#059669] text-xs font-semibold text-[#0d0f12] cursor-pointer disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {installingUpdate
+                            ? 'Installing…'
+                            : `Install v${availableUpdate.version}`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {updateStatus && (
+                    <div className="text-xs text-[#34d399] font-mono">
+                      {updateStatus}
+                    </div>
+                  )}
+                  {availableUpdate?.body && (
+                    <div className="p-2.5 rounded-lg bg-[#0d0f12] border border-[#232730] text-[11px] text-[#d1d5db] whitespace-pre-wrap">
+                      {availableUpdate.body}
+                    </div>
+                  )}
+                  {updateError && (
+                    <div className="text-xs text-[#fca5a5] font-mono">
+                      {updateError}
+                    </div>
+                  )}
+                </div>
               </section>
             )}
 

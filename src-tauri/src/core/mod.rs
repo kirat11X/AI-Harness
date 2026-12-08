@@ -8,6 +8,7 @@ pub mod secrets;
 pub mod skill_scanner;
 pub mod vault;
 pub mod voice;
+pub mod worktree;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

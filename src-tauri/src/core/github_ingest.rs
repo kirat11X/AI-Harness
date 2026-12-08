@@ -3625,7 +3625,7 @@ fn merge_gemini_skills_json(cfg_path: &Path, skill_dirs: &[PathBuf]) -> Result<(
     write_atomic(cfg_path, serialized.as_bytes())
 }
 
-fn ensure_git_info_exclude(exclude_path: &Path) -> Result<bool> {
+pub(crate) fn ensure_git_info_exclude(exclude_path: &Path) -> Result<bool> {
     if let Some(parent) = exclude_path.parent() {
         fs::create_dir_all(parent)?;
     }

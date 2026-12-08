@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-merge-tab-worktree"
+description = "Enables the merge_tab_worktree command without any pre-configured scope."
+commands.allow = ["merge_tab_worktree"]
+
+[[permission]]
+identifier = "deny-merge-tab-worktree"
+description = "Denies the merge_tab_worktree command without any pre-configured scope."
+commands.deny = ["merge_tab_worktree"]

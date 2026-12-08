@@ -34,16 +34,17 @@ Distributed under the **PolyForm Noncommercial License 1.0.0** (see `LICENSE`). 
   - `src/config.rs` — Persistent `~/.harness/settings.json` store (Models, Voice, API keys, SSH hosts, custom CLI providers).
   - `src/orchestrator.rs` — Central coordinator owning Settings, Runners, Profiles, Router, Vault, and VoiceService.
   - `src/core/` — Pure Rust domain modules:
-    - Existing: `mod.rs`, `runner.rs`, `profile.rs`, `router.rs`, `vault.rs`, `voice.rs`.
-    - Planned v1.0 module architecture:
-      - `secrets.rs` — OS keyring / encrypted credential store replacing plaintext secrets in `settings.json`.
-      - `redactor.rs` — Outbound secret/PII redaction before cloud API, telemetry, or browser dispatch.
-      - `github_ingest.rs` — Repository/issue/PR ingestion and context packaging.
-      - `skill_scanner.rs` — Static security & prompt-injection scanner for local/imported `SKILL.md` skills.
-      - `pipeline.rs` — Deterministic multi-step task/agent execution pipelines.
-      - `worktree.rs` — Isolated Git worktree lifecycle manager for parallel agent runs.
+    - `mod.rs`, `runner.rs`, `profile.rs`, `router.rs`, `vault.rs`, `voice.rs`.
+    - `secrets.rs` — OS keyring / encrypted credential store replacing plaintext secrets in `settings.json`.
+    - `redactor.rs` — Streaming secret/PII redaction firewall before PTY, API, telemetry, or vault dispatch.
+    - `github_ingest.rs` — Universal GitHub/Gist/archive/Markdown ingestion, classification, and symlink integration.
+    - `skill_scanner.rs` — Zero-execution static quarantine scanner for hidden Unicode, obfuscation, RCE, and bundled MCPs.
+    - `pipeline.rs` — 7-stage pipeline execution engine, SQLite WAL telemetry store, and bounded `TabStreamHub`.
+    - `worktree.rs` — Isolated Git worktree lifecycle manager for parallel local CLI agent runs.
+  - `tests/` — Offline `wiremock` integration suite (`v1_integration.rs`) and live 4-URL acceptance suite (`live_urls_acceptance.rs`).
 - `src-ui/` — React + TypeScript + Vite + `xterm.js` + Tailwind CSS Workspace & Settings UI.
-  - `isolation-dist/` *(planned v1.0)* — Sandboxed browser/webview isolation assets.
+  - `isolation-dist/` — Sandboxed Tauri v2 isolation pattern assets.
+- `e2e/` — WebdriverIO + `@wdio/tauri-service` desktop E2E verification suite.
 
 ## Build, Test & Verification Commands
 

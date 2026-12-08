@@ -1,24 +1,30 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import {
   CornerDownRight,
   Cpu,
+  GitBranch,
+  GitMerge,
   Globe,
   Laptop,
+  RefreshCw,
   Server,
   Terminal as TerminalIcon,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { AccountSwitchBanner } from './AccountSwitchBanner';
 import { BrowserToolbar } from './BrowserToolbar';
-import { decodeBase64Bytes, tauriApi } from '../lib/tauri';
+import { decodeBase64Bytes, formatError, tauriApi } from '../lib/tauri';
 import {
   TAB_STATUS_STYLES,
   type AccountProfile,
   type SshHostConfig,
   type TabInfo,
   type TabLimitReachedEvent,
+  type WorktreeDiffSummary,
 } from '../types/harness';
 
 interface TerminalPaneProps {
@@ -45,6 +51,7 @@ interface TerminalPaneProps {
     sshHostId: string | null;
   }) => Promise<string>;
   onContinueInCommandBar?: (tabId: string) => void;
+  onTabUpdated?: (tab: TabInfo) => void;
 }
 
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
@@ -61,7 +68,60 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onOpenBrowserLogin,
   onSaveResearchToVault,
   onContinueInCommandBar,
+  onTabUpdated,
 }) => {
+  const [wtPopoverOpen, setWtPopoverOpen] = useState(false);
+  const [wtLoading, setWtLoading] = useState(false);
+  const [wtDiff, setWtDiff] = useState<WorktreeDiffSummary | null>(null);
+  const [wtBusyAction, setWtBusyAction] = useState<'merge' | 'clean' | null>(
+    null
+  );
+  const [wtNotice, setWtNotice] = useState<string | null>(null);
+  const [wtError, setWtError] = useState<string | null>(null);
+
+  const loadWorktreeDiff = async () => {
+    setWtLoading(true);
+    setWtError(null);
+    try {
+      const summary = await tauriApi.getTabWorktreeDiff(tab.tab_id);
+      setWtDiff(summary);
+    } catch (err) {
+      setWtError(formatError(err));
+    } finally {
+      setWtLoading(false);
+    }
+  };
+
+  const handleMergeWorktree = async () => {
+    setWtBusyAction('merge');
+    setWtError(null);
+    setWtNotice(null);
+    try {
+      const summary = await tauriApi.mergeTabWorktree(tab.tab_id);
+      setWtNotice(summary);
+      await loadWorktreeDiff();
+    } catch (err) {
+      setWtError(formatError(err));
+    } finally {
+      setWtBusyAction(null);
+    }
+  };
+
+  const handleCleanWorktree = async () => {
+    setWtBusyAction('clean');
+    setWtError(null);
+    setWtNotice(null);
+    try {
+      const updated = await tauriApi.cleanupTabWorktree(tab.tab_id, true);
+      onTabUpdated?.(updated);
+      setWtPopoverOpen(false);
+      setWtDiff(null);
+    } catch (err) {
+      setWtError(formatError(err));
+    } finally {
+      setWtBusyAction(null);
+    }
+  };
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -320,6 +380,139 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           >
             {displayWorkdir}
           </span>
+
+          {tab.worktree_path && (
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !wtPopoverOpen;
+                  setWtPopoverOpen(next);
+                  if (next) {
+                    setWtNotice(null);
+                    setWtError(null);
+                    void loadWorktreeDiff();
+                  }
+                }}
+                title={`Isolated Git Worktree (${tab.worktree_branch ?? 'worktree'}) — inspect Diff / Merge / Clean`}
+                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#38bdf8]/12 hover:bg-[#38bdf8]/22 border border-[#38bdf8]/40 text-[10px] font-mono text-[#7dd3fc] hover:text-white transition-colors cursor-pointer"
+              >
+                <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                <span className="max-w-[160px] truncate">
+                  {tab.worktree_branch ?? 'worktree'}
+                </span>
+                <span className="text-[#38bdf8]/80">· Diff / Merge / Clean</span>
+              </button>
+
+              {wtPopoverOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setWtPopoverOpen(false)}
+                  />
+                  <div className="absolute left-0 mt-1.5 w-96 z-40 rounded-lg bg-[#1a1e26] border border-[#232730] shadow-2xl p-3 space-y-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white flex items-center gap-1.5">
+                          <GitBranch className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                          <span className="truncate font-mono">
+                            {tab.worktree_branch ?? 'Isolated Worktree'}
+                          </span>
+                        </div>
+                        <div
+                          className="text-[10px] font-mono text-[#9ca3af] truncate mt-0.5"
+                          title={tab.worktree_path}
+                        >
+                          {tab.worktree_path}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void loadWorktreeDiff()}
+                          disabled={wtLoading}
+                          title="Refresh worktree diff"
+                          className="p-1 rounded bg-[#0d0f12] hover:bg-[#232730] border border-[#232730] text-[#9ca3af] hover:text-white cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${wtLoading ? 'animate-spin' : ''}`}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setWtPopoverOpen(false)}
+                          className="p-1 rounded text-[#9ca3af] hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded bg-[#0d0f12] border border-[#232730] p-2 space-y-1 max-h-44 overflow-y-auto">
+                      {wtLoading && !wtDiff ? (
+                        <div className="text-[11px] text-[#9ca3af]">
+                          Loading worktree status…
+                        </div>
+                      ) : wtDiff ? (
+                        <>
+                          <div className="text-[10px] font-mono text-[#9ca3af]">
+                            Changed files: {wtDiff.changed_files}
+                          </div>
+                          {wtDiff.diff_stat ? (
+                            <pre className="text-[10px] font-mono text-[#e5e7eb] whitespace-pre-wrap break-words">
+                              {wtDiff.diff_stat}
+                            </pre>
+                          ) : wtDiff.status_porcelain ? (
+                            <pre className="text-[10px] font-mono text-[#e5e7eb] whitespace-pre-wrap break-words">
+                              {wtDiff.status_porcelain}
+                            </pre>
+                          ) : (
+                            <div className="text-[11px] text-[#6b7280]">
+                              Working tree clean (no uncommitted edits).
+                            </div>
+                          )}
+                        </>
+                      ) : null}
+                    </div>
+
+                    {wtNotice && (
+                      <div className="text-[11px] text-[#34d399] font-mono bg-[#10b981]/10 border border-[#10b981]/30 rounded px-2 py-1">
+                        {wtNotice}
+                      </div>
+                    )}
+                    {wtError && (
+                      <div className="text-[11px] text-[#fca5a5] font-mono bg-[#ef4444]/10 border border-[#ef4444]/35 rounded px-2 py-1">
+                        {wtError}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#232730]">
+                      <button
+                        type="button"
+                        disabled={wtBusyAction !== null}
+                        onClick={() => void handleMergeWorktree()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#10b981]/15 hover:bg-[#10b981]/25 border border-[#10b981]/40 text-[11px] font-medium text-[#34d399] hover:text-white cursor-pointer disabled:opacity-50"
+                      >
+                        <GitMerge className="w-3 h-3" />
+                        {wtBusyAction === 'merge'
+                          ? 'Merging…'
+                          : 'Merge into Base'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={wtBusyAction !== null}
+                        onClick={() => void handleCleanWorktree()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#ef4444]/15 hover:bg-[#ef4444]/25 border border-[#ef4444]/40 text-[11px] font-medium text-[#fca5a5] hover:text-white cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        {wtBusyAction === 'clean' ? 'Cleaning…' : 'Clean'}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
