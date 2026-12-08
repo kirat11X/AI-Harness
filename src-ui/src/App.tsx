@@ -3,14 +3,15 @@ import { Cpu, Globe, Laptop, OctagonX, Plus, Server, Terminal, X } from 'lucide-
 import { CommandBar } from './components/CommandBar';
 import { GitHubIngestModal } from './components/GitHubIngestModal';
 import { ImportAccountsModal } from './components/ImportAccountsModal';
+import { PipelineMiniStepper } from './components/PipelineMiniStepper';
+import { PipelineView } from './components/PipelineView';
 import { QuickApiModal } from './components/QuickApiModal';
 import { SettingsView, type SettingsTabId } from './components/SettingsView';
-import { Sidebar } from './components/Sidebar';
+import { Sidebar, type AppView } from './components/Sidebar';
 import { TerminalPane } from './components/TerminalPane';
 import { VaultDrawer } from './components/VaultDrawer';
 import { VoicePanel } from './components/VoicePanel';
 import {
-  decodeBase64Bytes,
   FALLBACK_PROVIDERS,
   FALLBACK_SETTINGS,
   FALLBACK_VOICE_STATUS,
@@ -25,8 +26,12 @@ import {
   type AppSettings,
   type BrowserProviderConfig,
   type DispatchMode,
+  type PipelineEventPayload,
+  type PipelineRunSummary,
+  type PipelineStageRecord,
   type ProviderConfig,
   type ProviderInfo,
+  type StageId,
   type TabInfo,
   type TabLimitReachedEvent,
   type VaultItemMeta,
@@ -65,9 +70,7 @@ function loadInitialWorkspaces(): string[] {
 export const App: React.FC = () => {
   const tauriAvailable = isTauriRuntime();
 
-  const [activeView, setActiveView] = useState<'workspace' | 'settings'>(
-    'workspace'
-  );
+  const [activeView, setActiveView] = useState<AppView>('workspace');
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('models');
   const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
 
@@ -144,11 +147,18 @@ export const App: React.FC = () => {
   const [ingestModalOpen, setIngestModalOpen] = useState(false);
   const [ingestInitialUrl, setIngestInitialUrl] = useState<string | null>(null);
 
-  // Per-tab PTY output streaming sinks & pre-mount buffer
-  const outputSinksRef = useRef<Map<string, (bytes: Uint8Array) => void>>(
-    new Map()
-  );
-  const pendingOutputRef = useRef<Map<string, Uint8Array[]>>(new Map());
+  // Pipeline state for MiniStepper & PipelineView coordination
+  const [latestPipelineRun, setLatestPipelineRun] =
+    useState<PipelineRunSummary | null>(null);
+  const [latestPipelineStages, setLatestPipelineStages] = useState<
+    PipelineStageRecord[]
+  >([]);
+  const [selectedPipelineRunId, setSelectedPipelineRunId] = useState<
+    string | null
+  >(null);
+  const [pipelineInspectorStageId, setPipelineInspectorStageId] =
+    useState<StageId | null>(null);
+  const latestPipelineRunIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     try {
@@ -279,6 +289,20 @@ export const App: React.FC = () => {
       setVaultItems(loadedVault);
       setVoiceStatus(loadedVoice);
 
+      const recentRuns = await tauriApi.listPipelineRuns(1).catch(() => []);
+      if (!cancelled && recentRuns.length > 0) {
+        const latest = recentRuns[0];
+        latestPipelineRunIdRef.current = latest.run_id;
+        setLatestPipelineRun(latest);
+        setSelectedPipelineRunId((prev) => prev ?? latest.run_id);
+        const detail = await tauriApi
+          .getPipelineRunDetail(latest.run_id)
+          .catch(() => null);
+        if (!cancelled && detail) {
+          setLatestPipelineStages(detail.stages);
+        }
+      }
+
       await refreshProfilesForProviders(resolvedProviders);
     };
 
@@ -338,23 +362,6 @@ export const App: React.FC = () => {
             : [...prev, tab];
         });
         setActiveTabId(tab.tab_id);
-      });
-
-      const u2 = await tauriApi.onTabOutput((evt) => {
-        if (!active) return;
-        try {
-          const bytes = decodeBase64Bytes(evt.data_b64);
-          const sink = outputSinksRef.current.get(evt.tab_id);
-          if (sink) {
-            sink(bytes);
-          } else {
-            const queue = pendingOutputRef.current.get(evt.tab_id) ?? [];
-            queue.push(bytes);
-            pendingOutputRef.current.set(evt.tab_id, queue);
-          }
-        } catch {
-          // Ignore malformed base64 chunk
-        }
       });
 
       const u3 = await tauriApi.onTabStatus((evt) => {
@@ -423,7 +430,42 @@ export const App: React.FC = () => {
         }
       });
 
-      unlisteners.push(u1, u2, u3, u4, u5, u6);
+      const u7 = await tauriApi.subscribePipeline(
+        null,
+        (payload: PipelineEventPayload) => {
+          if (!active) return;
+          if (payload.kind === 'run_updated') {
+            const run = payload.run;
+            const isNewRun = latestPipelineRunIdRef.current !== run.run_id;
+            latestPipelineRunIdRef.current = run.run_id;
+            setLatestPipelineRun(run);
+            if (isNewRun) {
+              setLatestPipelineStages([]);
+              setSelectedPipelineRunId(run.run_id);
+            }
+          } else if (payload.kind === 'stage_updated') {
+            if (latestPipelineRunIdRef.current !== payload.run_id) {
+              latestPipelineRunIdRef.current = payload.run_id;
+              setLatestPipelineStages([payload.stage]);
+            } else {
+              setLatestPipelineStages((prev) => {
+                const exists = prev.some(
+                  (s) => s.stage_id === payload.stage.stage_id
+                );
+                return exists
+                  ? prev.map((s) =>
+                      s.stage_id === payload.stage.stage_id ? payload.stage : s
+                    )
+                  : [...prev, payload.stage].sort(
+                      (a, b) => a.ordinal - b.ordinal
+                    );
+              });
+            }
+          }
+        }
+      );
+
+      unlisteners.push(u1, u3, u4, u5, u6, u7);
     };
 
     void bind();
@@ -440,24 +482,6 @@ export const App: React.FC = () => {
     joinPromptAndSpeech,
     refreshProviderProfiles,
   ]);
-
-  const registerOutputSink = useCallback(
-    (tabId: string, writer: (bytes: Uint8Array) => void) => {
-      outputSinksRef.current.set(tabId, writer);
-      const pending = pendingOutputRef.current.get(tabId);
-      if (pending && pending.length > 0) {
-        for (const chunk of pending) {
-          writer(chunk);
-        }
-        pendingOutputRef.current.delete(tabId);
-      }
-    },
-    []
-  );
-
-  const unregisterOutputSink = useCallback((tabId: string) => {
-    outputSinksRef.current.delete(tabId);
-  }, []);
 
   const applySpawnResult = useCallback(
     (tabsSpawned: TabInfo[], note: string | null, usedFallback: boolean) => {
@@ -554,8 +578,6 @@ export const App: React.FC = () => {
     } catch {
       // Remove tab locally even if already exited
     }
-    pendingOutputRef.current.delete(tabId);
-    outputSinksRef.current.delete(tabId);
     setLimitInfoByTab((prev) => {
       const next = { ...prev };
       delete next[tabId];
@@ -918,8 +940,6 @@ export const App: React.FC = () => {
     setForceStopBusy(true);
     try {
       await tauriApi.killAllTabs();
-      pendingOutputRef.current.clear();
-      outputSinksRef.current.clear();
       setLimitInfoByTab({});
       setTabs([]);
       setActiveTabId(null);
@@ -960,7 +980,13 @@ export const App: React.FC = () => {
       {/* Left Sidebar */}
       <Sidebar
         activeView={activeView}
-        onSelectView={setActiveView}
+        onSelectView={(view) => {
+          if (view === 'pipeline') {
+            setPipelineInspectorStageId(null);
+          }
+          setActiveView(view);
+        }}
+        activePipelineStatus={latestPipelineRun?.status ?? null}
         workspaces={workspaces}
         activeWorkdir={activeWorkdir}
         onSelectWorkdir={(path) => {
@@ -1027,11 +1053,11 @@ export const App: React.FC = () => {
         onOpenImportAccounts={() => setImportAccountsOpen(true)}
       />
 
-      {/* Right Main Column: Keep Workspace mounted via CSS hidden so xterm scrollback survives Settings switches! */}
+      {/* Right Main Column: Keep Workspace mounted via CSS hidden so xterm scrollback survives view switches! */}
       <div
         className={
           activeView === 'workspace'
-            ? 'flex-1 min-w-0 flex flex-col h-full'
+            ? 'flex-1 min-w-0 flex flex-col min-h-0'
             : 'hidden'
         }
       >
@@ -1089,6 +1115,21 @@ export const App: React.FC = () => {
           onOpenGitHubIngest={handleOpenGitHubIngest}
           onVoicePushToTalk={handleVoicePushToTalk}
           tauriAvailable={tauriAvailable}
+        />
+
+        <PipelineMiniStepper
+          run={latestPipelineRun}
+          stages={latestPipelineStages}
+          onViewPipeline={(runId) => {
+            setSelectedPipelineRunId(runId);
+            setPipelineInspectorStageId(null);
+            setActiveView('pipeline');
+          }}
+          onReviewQuarantine={(runId) => {
+            setSelectedPipelineRunId(runId);
+            setPipelineInspectorStageId('quarantine_scan');
+            setActiveView('pipeline');
+          }}
         />
 
         {/* Tab Strip */}
@@ -1329,13 +1370,27 @@ export const App: React.FC = () => {
                 onOpenBrowserLogin={handleOpenBrowserLogin}
                 onSaveResearchToVault={handleSaveResearch}
                 onContinueInCommandBar={handleContinueInCommandBar}
-                registerOutputSink={registerOutputSink}
-                unregisterOutputSink={unregisterOutputSink}
               />
             ))
           )}
         </main>
       </div>
+
+      {/* Live Pipeline DAG & Telemetry View */}
+      {activeView === 'pipeline' && (
+        <PipelineView
+          tabs={tabs}
+          selectedRunId={selectedPipelineRunId}
+          onSelectRunId={setSelectedPipelineRunId}
+          initialInspectorStageId={pipelineInspectorStageId}
+          onJumpToTab={(tabId) => {
+            setActiveTabId(tabId);
+            setContinueTabId(tabId);
+            setActiveView('workspace');
+          }}
+          onBackToWorkspace={() => setActiveView('workspace')}
+        />
+      )}
 
       {/* Settings View */}
       {activeView === 'settings' && (

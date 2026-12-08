@@ -50,12 +50,14 @@ export interface TabInfo {
   skills: string[];
   status: TabStatus;
   created_at: string;
+  pipeline_run_id?: string | null;
 }
 
 export interface RouteAndSpawnResult {
   tabs: TabInfo[];
   used_fallback: boolean;
   note: string | null;
+  pipeline_run_id?: string | null;
 }
 
 export interface RoutedTask {
@@ -257,10 +259,82 @@ export interface VoiceRouteResponse {
   routed: RouteAndSpawnResult;
 }
 
-export interface TabOutputEvent {
+export interface PtyChunkPayload {
   tab_id: string;
+  seq: number;
   data_b64: string;
 }
+
+export type StageId =
+  | 'intake'
+  | 'github_fetch'
+  | 'quarantine_scan'
+  | 'skill_integration'
+  | 'span_routing'
+  | 'workspace_isolation'
+  | 'execution';
+
+export type StageStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'skipped'
+  | 'waiting_approval'
+  | 'failed';
+
+export type PipelineRunStatus =
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export interface PipelineStageRecord {
+  run_id: string;
+  stage_id: StageId;
+  ordinal: number;
+  title: string;
+  status: StageStatus;
+  started_at: string | null;
+  completed_at: string | null;
+  elapsed_ms: number | null;
+  summary_pill: string | null;
+  metadata_json: string;
+}
+
+export interface PipelineEventRecord {
+  id: number;
+  run_id: string;
+  stage_id: StageId | null;
+  category: string;
+  severity: string;
+  message: string;
+  payload_json: string;
+  created_at: string;
+}
+
+export interface PipelineRunSummary {
+  run_id: string;
+  trigger_kind: string;
+  raw_input_preview: string;
+  input_byte_len: number;
+  status: PipelineRunStatus;
+  workdir: string;
+  started_at: string;
+  completed_at: string | null;
+  dropped_bytes: number;
+}
+
+export interface PipelineRunDetail {
+  run: PipelineRunSummary;
+  stages: PipelineStageRecord[];
+  events: PipelineEventRecord[];
+}
+
+export type PipelineEventPayload =
+  | { kind: 'run_updated'; run: PipelineRunSummary }
+  | { kind: 'stage_updated'; run_id: string; stage: PipelineStageRecord }
+  | { kind: 'event_logged'; event: PipelineEventRecord };
 
 export interface TabStatusEvent {
   tab_id: string;
@@ -531,6 +605,7 @@ export interface StagedIngestReport {
   staged: StagedIngestion;
   classification: ClassificationReport;
   scan_report: SecurityScanReport;
+  pipeline_run_id?: string | null;
 }
 
 export interface StagedIntegrationChoice {

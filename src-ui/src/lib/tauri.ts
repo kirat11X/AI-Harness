@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AccountProfile,
@@ -9,8 +9,12 @@ import type {
   GitHubBulkImportResponse,
   GitHubVaultSource,
   IntegrationOutcome,
+  PipelineEventPayload,
+  PipelineRunDetail,
+  PipelineRunSummary,
   ProviderConfig,
   ProviderInfo,
+  PtyChunkPayload,
   RouteAndSpawnResult,
   RoutedTask,
   SecretMetadata,
@@ -21,7 +25,6 @@ import type {
   StoredSshKeyInfo,
   TabInfo,
   TabLimitReachedEvent,
-  TabOutputEvent,
   TabStatusEvent,
   VaultItem,
   VaultItemMeta,
@@ -617,13 +620,60 @@ export const tauriApi = {
     });
   },
 
-  // Events
+  // Events & Channels
   onTabCreated(handler: (tab: TabInfo) => void): Promise<UnlistenFn> {
     return subscribeEvent<TabInfo>('tab:created', handler);
   },
 
-  onTabOutput(handler: (evt: TabOutputEvent) => void): Promise<UnlistenFn> {
-    return subscribeEvent<TabOutputEvent>('tab:output', handler);
+  async attachTabStream(
+    tabId: string,
+    onChunk: (chunk: PtyChunkPayload) => void
+  ): Promise<() => void> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    let active = true;
+    const channel = new Channel<PtyChunkPayload>((chunk) => {
+      if (active) {
+        onChunk(chunk);
+      }
+    });
+    await invoke('attach_tab_stream', { tabId, onOutput: channel });
+    return () => {
+      active = false;
+      channel.onmessage = () => {};
+    };
+  },
+
+  async subscribePipeline(
+    runId: string | null,
+    onEvent: (event: PipelineEventPayload) => void
+  ): Promise<() => void> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    let active = true;
+    const channel = new Channel<PipelineEventPayload>((event) => {
+      if (active) {
+        onEvent(event);
+      }
+    });
+    await invoke('subscribe_pipeline', { runId, onEvent: channel });
+    return () => {
+      active = false;
+      channel.onmessage = () => {};
+    };
+  },
+
+  async listPipelineRuns(
+    limit: number | null = 30
+  ): Promise<PipelineRunSummary[]> {
+    if (!isTauriRuntime()) return [];
+    return callCommand<PipelineRunSummary[]>('list_pipeline_runs', { limit });
+  },
+
+  getPipelineRunDetail(runId: string): Promise<PipelineRunDetail> {
+    return callCommand<PipelineRunDetail>('get_pipeline_run_detail', { runId });
   },
 
   onTabStatus(handler: (evt: TabStatusEvent) => void): Promise<UnlistenFn> {

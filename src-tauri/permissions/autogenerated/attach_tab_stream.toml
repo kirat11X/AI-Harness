@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-attach-tab-stream"
+description = "Enables the attach_tab_stream command without any pre-configured scope."
+commands.allow = ["attach_tab_stream"]
+
+[[permission]]
+identifier = "deny-attach-tab-stream"
+description = "Denies the attach_tab_stream command without any pre-configured scope."
+commands.deny = ["attach_tab_stream"]

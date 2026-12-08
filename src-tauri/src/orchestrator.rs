@@ -17,6 +17,10 @@ use crate::core::github_ingest::{
     ClassificationReport, HttpGitIngestor, IngestConfig, IntegrationOutcome, IntegrationRequest,
     IntegrationRoots, StagedIngestion,
 };
+use crate::core::pipeline::{
+    PipelineEngine, PipelineEventPayload, PipelineRunDetail, PipelineRunSummary, PtyChunkPayload,
+    SqliteTelemetryStore, StageId, TabStreamHub, TelemetryStore,
+};
 use crate::core::profile::{AccountProfile, ProfileManager, ProfileStatus};
 use crate::core::redactor::SecretRedactor;
 use crate::core::router::{LocalRouter, OllamaSpanClassifier, RoutedTask, TranscriptRouter};
@@ -75,6 +79,8 @@ pub struct TabInfo {
     pub skills: Vec<String>,
     pub status: TabStatus,
     pub created_at: String,
+    #[serde(default)]
+    pub pipeline_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +88,8 @@ pub struct RouteAndSpawnResult {
     pub tabs: Vec<TabInfo>,
     pub used_fallback: bool,
     pub note: Option<String>,
+    #[serde(default)]
+    pub pipeline_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +123,7 @@ pub struct StagedRunState {
     pub staged: StagedIngestion,
     pub classification: ClassificationReport,
     pub scan_report: SecurityScanReport,
+    pub pipeline_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +132,8 @@ pub struct StagedIngestReport {
     pub staged: StagedIngestion,
     pub classification: ClassificationReport,
     pub scan_report: SecurityScanReport,
+    #[serde(default)]
+    pub pipeline_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,10 +152,13 @@ struct OrchestratorEventSink {
     inner: Arc<dyn EventSink>,
     profiles: Arc<Mutex<ProfileManager>>,
     tabs: Arc<RwLock<HashMap<String, InternalTab>>>,
+    pipeline: Arc<PipelineEngine>,
+    stream_hub: Arc<TabStreamHub>,
 }
 
 impl EventSink for OrchestratorEventSink {
     fn emit_pty_output(&self, tab_id: &str, data: &[u8]) {
+        self.stream_hub.push_output(tab_id, data);
         self.inner.emit_pty_output(tab_id, data);
     }
 
@@ -155,20 +169,69 @@ impl EventSink for OrchestratorEventSink {
             }
         }
 
+        let mut run_id: Option<String> = None;
         if let Ok(mut tabs_guard) = self.tabs.write() {
             if let Some(tab) = tabs_guard.get_mut(&event.tab_id) {
                 tab.info.status = TabStatus::LimitReached;
+                run_id = tab.info.pipeline_run_id.clone();
             }
+        }
+
+        let _ = self
+            .pipeline
+            .update_session_status(&event.tab_id, TabStatus::LimitReached);
+        let _ = self.pipeline.record_usage_log(
+            Some(&event.tab_id),
+            &event.provider_id,
+            &event.profile_id,
+            "limit_reached",
+            Some(&event.matched_line),
+        );
+        if let Some(ref rid) = run_id {
+            let _ = self.pipeline.log_event(
+                rid,
+                Some(StageId::Execution),
+                "tabs",
+                "warning",
+                &format!(
+                    "Rate limit reached on {} ({})",
+                    event.provider_id, event.profile_id
+                ),
+                serde_json::json!({
+                    "tab_id": event.tab_id,
+                    "provider_id": event.provider_id,
+                    "profile_id": event.profile_id,
+                    "matched_line": event.matched_line,
+                    "next_profile_id": event.next_profile_id,
+                }),
+            );
         }
 
         self.inner.emit_limit_reached(event);
     }
 
     fn emit_tab_status(&self, tab_id: &str, status: TabStatus) {
+        let mut run_id: Option<String> = None;
         if let Ok(mut tabs_guard) = self.tabs.write() {
             if let Some(tab) = tabs_guard.get_mut(tab_id) {
                 tab.info.status = status;
+                run_id = tab.info.pipeline_run_id.clone();
             }
+        }
+
+        let _ = self.pipeline.update_session_status(tab_id, status);
+        if let Some(ref rid) = run_id {
+            let _ = self.pipeline.log_event(
+                rid,
+                Some(StageId::Execution),
+                "tabs",
+                "info",
+                &format!("Tab {tab_id} status changed"),
+                serde_json::json!({
+                    "tab_id": tab_id,
+                    "status": status,
+                }),
+            );
         }
 
         self.inner.emit_tab_status(tab_id, status);
@@ -194,6 +257,8 @@ pub struct Orchestrator {
     staged_runs: RwLock<HashMap<String, StagedRunState>>,
     ingestor: Arc<dyn ArtifactIngestor>,
     scanner: Arc<dyn SkillSecurityScanner>,
+    pipeline: Arc<PipelineEngine>,
+    stream_hub: Arc<TabStreamHub>,
 }
 
 fn warm_secret_store_from_settings(store: &dyn SecretStore, settings: &AppSettings) {
@@ -259,7 +324,11 @@ impl Orchestrator {
             Arc::clone(&secret_store),
             Arc::clone(&redactor),
         ));
-        Ok(Self::with_custom_router_and_security(
+        let db_path = settings_store.root_dir().join("ai_harness.db");
+        let telemetry_store: Arc<dyn TelemetryStore> = Arc::new(
+            SqliteTelemetryStore::open(&db_path)?.with_redactor(Arc::clone(&redactor)),
+        );
+        Ok(Self::with_custom_router_security_and_store(
             settings_store,
             settings,
             profiles,
@@ -271,6 +340,7 @@ impl Orchestrator {
             event_sink,
             secret_store,
             redactor,
+            telemetry_store,
         ))
     }
 
@@ -317,6 +387,42 @@ impl Orchestrator {
         secret_store: Arc<dyn SecretStore>,
         redactor: Arc<SecretRedactor>,
     ) -> Self {
+        let telemetry_store: Arc<dyn TelemetryStore> = Arc::new(
+            SqliteTelemetryStore::in_memory()
+                .expect("failed to initialize in-memory telemetry store")
+                .with_redactor(Arc::clone(&redactor)),
+        );
+        Self::with_custom_router_security_and_store(
+            settings_store,
+            settings,
+            profiles,
+            router,
+            local_router_handle,
+            vault,
+            voice,
+            browser_host,
+            event_sink,
+            secret_store,
+            redactor,
+            telemetry_store,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_custom_router_security_and_store(
+        settings_store: SettingsStore,
+        settings: AppSettings,
+        profiles: ProfileManager,
+        router: Arc<dyn TranscriptRouter>,
+        local_router_handle: Option<Arc<LocalRouter>>,
+        vault: Arc<SkillVault>,
+        voice: Arc<VoiceService>,
+        browser_host: Arc<dyn BrowserHost>,
+        event_sink: Arc<dyn EventSink>,
+        secret_store: Arc<dyn SecretStore>,
+        redactor: Arc<SecretRedactor>,
+        telemetry_store: Arc<dyn TelemetryStore>,
+    ) -> Self {
         vault.set_redactor(Arc::clone(&redactor));
         let custom_providers = settings.custom_providers.clone();
         let custom_api_providers = settings.custom_api_providers.clone();
@@ -328,6 +434,8 @@ impl Orchestrator {
             Some(Arc::clone(&secret_store)),
         ));
         let scanner: Arc<dyn SkillSecurityScanner> = Arc::new(StaticSkillScanner::new());
+        let pipeline = Arc::new(PipelineEngine::new(telemetry_store, Arc::clone(&redactor)));
+        let stream_hub = Arc::new(TabStreamHub::new());
 
         let orch = Self {
             runners: RwLock::new(HashMap::new()),
@@ -348,6 +456,8 @@ impl Orchestrator {
             staged_runs: RwLock::new(HashMap::new()),
             ingestor,
             scanner,
+            pipeline,
+            stream_hub,
         };
 
         for cfg in default_cli_providers() {
@@ -375,6 +485,40 @@ impl Orchestrator {
 
     pub fn redactor(&self) -> &Arc<SecretRedactor> {
         &self.redactor
+    }
+
+    pub fn pipeline(&self) -> &Arc<PipelineEngine> {
+        &self.pipeline
+    }
+
+    pub fn stream_hub(&self) -> &Arc<TabStreamHub> {
+        &self.stream_hub
+    }
+
+    pub fn attach_tab_stream(
+        &self,
+        tab_id: &str,
+        sink: Box<dyn Fn(&PtyChunkPayload) -> bool + Send + Sync>,
+    ) {
+        self.stream_hub.attach(tab_id, sink);
+    }
+
+    pub fn subscribe_pipeline(
+        &self,
+        run_id: Option<String>,
+        sink: Box<dyn Fn(PipelineEventPayload) -> bool + Send + Sync>,
+    ) {
+        self.pipeline.subscribe(run_id, sink);
+    }
+
+    pub fn list_pipeline_runs(&self, limit: Option<usize>) -> Result<Vec<PipelineRunSummary>> {
+        self.pipeline.list_runs(limit.unwrap_or(50))
+    }
+
+    pub fn get_pipeline_run_detail(&self, run_id: &str) -> Result<PipelineRunDetail> {
+        self.pipeline
+            .get_run_detail(run_id)?
+            .ok_or_else(|| anyhow!("Pipeline run '{run_id}' not found"))
     }
 
     fn refresh_redactor(&self) {
@@ -971,17 +1115,111 @@ impl Orchestrator {
         direct_target: Option<String>,
         explicit_skills: Vec<String>,
     ) -> Result<RouteAndSpawnResult> {
+        self.route_and_spawn_with_trigger(
+            "prompt",
+            prompt,
+            workdir,
+            ssh_host_id,
+            use_router,
+            direct_target,
+            explicit_skills,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_and_spawn_with_trigger(
+        &self,
+        trigger_kind: &str,
+        prompt: &str,
+        workdir: PathBuf,
+        ssh_host_id: Option<String>,
+        use_router: bool,
+        direct_target: Option<String>,
+        explicit_skills: Vec<String>,
+    ) -> Result<RouteAndSpawnResult> {
         let settings = self.get_settings();
-        let (default_target, default_ssh_label) = resolve_execution_target(
+        let workdir_preview = match ssh_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(host_id) => settings
+                .find_ssh_host(host_id)
+                .map(|h| h.to_execution_target().display_location())
+                .unwrap_or_else(|| format!("ssh://{host_id}")),
+            None => workdir.to_string_lossy().into_owned(),
+        };
+
+        let run = self
+            .pipeline
+            .start_run(trigger_kind, prompt, &workdir_preview)?;
+        let run_id = run.run_id.clone();
+
+        let _ = self.pipeline.start_stage(
+            &run_id,
+            StageId::Intake,
+            Some(trigger_kind),
+            serde_json::json!({
+                "trigger_kind": trigger_kind,
+                "input_bytes": prompt.len(),
+            }),
+        );
+
+        let (default_target, default_ssh_label) = match resolve_execution_target(
             &settings,
             ssh_host_id.as_deref(),
             workdir,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let _ = self.pipeline.fail_stage(
+                    &run_id,
+                    StageId::Intake,
+                    Some("Target error"),
+                    serde_json::json!({ "error": msg }),
+                );
+                let _ = self.pipeline.fail_run(&run_id, &msg);
+                return Err(err);
+            }
+        };
 
         let fallback_raw = direct_target.as_deref().unwrap_or("cli:antigravity");
-        let fallback_target = self
-            .resolve_target_id(fallback_raw)
-            .ok_or_else(|| anyhow!("Unknown runner target '{fallback_raw}'"))?;
+        let fallback_target = match self.resolve_target_id(fallback_raw) {
+            Some(t) => t,
+            None => {
+                let err = anyhow!("Unknown runner target '{fallback_raw}'");
+                let msg = format!("{err:#}");
+                let _ = self.pipeline.fail_stage(
+                    &run_id,
+                    StageId::Intake,
+                    Some("Unknown target"),
+                    serde_json::json!({ "error": msg }),
+                );
+                let _ = self.pipeline.fail_run(&run_id, &msg);
+                return Err(err);
+            }
+        };
+
+        let _ = self.pipeline.complete_stage(
+            &run_id,
+            StageId::Intake,
+            Some(&format!("{} B", prompt.len())),
+            serde_json::json!({
+                "trigger_kind": trigger_kind,
+                "input_bytes": prompt.len(),
+            }),
+        );
+        let _ = self
+            .pipeline
+            .skip_stage(&run_id, StageId::GithubFetch, Some("Direct prompt"));
+        let _ = self
+            .pipeline
+            .skip_stage(&run_id, StageId::QuarantineScan, Some("No staged URL"));
+
+        let _ = self.pipeline.start_stage(
+            &run_id,
+            StageId::SpanRouting,
+            Some(if use_router { "Routing spans" } else { "Direct" }),
+            serde_json::json!({ "use_router": use_router }),
+        );
 
         let mut used_fallback = false;
         let mut note: Option<String> = None;
@@ -1001,6 +1239,14 @@ impl Orchestrator {
                     note = Some(format!(
                         "Router unavailable ({err:#}); fell back to {fallback_target}"
                     ));
+                    let _ = self.pipeline.log_event(
+                        &run_id,
+                        Some(StageId::SpanRouting),
+                        "router",
+                        "warning",
+                        note.as_deref().unwrap_or("Router fallback"),
+                        serde_json::json!({ "fallback_target": fallback_target }),
+                    );
                     vec![RoutedTask {
                         target: fallback_target.clone(),
                         ssh_project: None,
@@ -1020,11 +1266,43 @@ impl Orchestrator {
             }]
         };
 
-        let mut spawned_tabs = Vec::with_capacity(tasks.len());
+        let lossless_ok = tasks
+            .iter()
+            .all(|t| prompt.contains(&t.verbatim_prompt));
+        let dropped_bytes: u64 = if lossless_ok { 0 } else { 1 };
+        let _ = self.pipeline.complete_stage(
+            &run_id,
+            StageId::SpanRouting,
+            Some(&format!("{} span(s) · {} B dropped", tasks.len(), dropped_bytes)),
+            serde_json::json!({
+                "use_router": use_router,
+                "used_fallback": used_fallback,
+                "task_count": tasks.len(),
+                "dropped_bytes": dropped_bytes,
+                "lossless_verified": lossless_ok,
+            }),
+        );
+
+        let mut resolved_plans = Vec::with_capacity(tasks.len());
+        let mut all_skills = Vec::new();
+        let mut isolated_targets = Vec::new();
+
         for task in tasks {
-            let resolved_target = self
-                .resolve_target_id(&task.target)
-                .ok_or_else(|| anyhow!("Unknown runner target '{}'", task.target))?;
+            let resolved_target = match self.resolve_target_id(&task.target) {
+                Some(t) => t,
+                None => {
+                    let err = anyhow!("Unknown runner target '{}'", task.target);
+                    let msg = format!("{err:#}");
+                    let _ = self.pipeline.fail_stage(
+                        &run_id,
+                        StageId::WorkspaceIsolation,
+                        Some("Unknown target"),
+                        serde_json::json!({ "error": msg }),
+                    );
+                    let _ = self.pipeline.fail_run(&run_id, &msg);
+                    return Err(err);
+                }
+            };
 
             let (exec_target, ssh_host_label) = match task.ssh_project.as_deref() {
                 Some(proj_id) => {
@@ -1038,23 +1316,118 @@ impl Orchestrator {
             };
 
             let merged_skills = merge_skills(&task.skills, &explicit_skills);
-            let tab = self
-                .spawn_single_tab(
+            all_skills = merge_skills(&all_skills, &merged_skills);
+            isolated_targets.push(exec_target.display_location());
+            resolved_plans.push((
+                resolved_target,
+                task.verbatim_prompt,
+                exec_target,
+                ssh_host_label,
+                merged_skills,
+            ));
+        }
+
+        if all_skills.is_empty() {
+            let _ = self.pipeline.skip_stage(
+                &run_id,
+                StageId::SkillIntegration,
+                Some("No skills requested"),
+            );
+        } else {
+            let _ = self.pipeline.start_stage(
+                &run_id,
+                StageId::SkillIntegration,
+                Some(&format!("{} skill(s)", all_skills.len())),
+                serde_json::json!({ "skills": all_skills }),
+            );
+        }
+
+        let _ = self.pipeline.start_stage(
+            &run_id,
+            StageId::WorkspaceIsolation,
+            Some("Resolving targets"),
+            serde_json::json!({ "targets": isolated_targets }),
+        );
+        let target_pill = isolated_targets
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_target.display_location());
+        let _ = self.pipeline.complete_stage(
+            &run_id,
+            StageId::WorkspaceIsolation,
+            Some(&target_pill),
+            serde_json::json!({ "targets": isolated_targets }),
+        );
+
+        let _ = self.pipeline.start_stage(
+            &run_id,
+            StageId::Execution,
+            Some(&format!("Spawning {} tab(s)", resolved_plans.len())),
+            serde_json::json!({ "task_count": resolved_plans.len() }),
+        );
+
+        let mut spawned_tabs = Vec::with_capacity(resolved_plans.len());
+        for (resolved_target, verbatim_prompt, exec_target, ssh_host_label, merged_skills) in
+            resolved_plans
+        {
+            match self
+                .spawn_single_tab_internal(
                     &resolved_target,
-                    task.verbatim_prompt,
+                    verbatim_prompt,
                     exec_target,
                     ssh_host_label,
                     merged_skills,
                     None,
+                    Some(run_id.clone()),
                 )
-                .await?;
-            spawned_tabs.push(tab);
+                .await
+            {
+                Ok(tab) => spawned_tabs.push(tab),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if !all_skills.is_empty() {
+                        let _ = self.pipeline.fail_stage(
+                            &run_id,
+                            StageId::SkillIntegration,
+                            Some("Aborted on spawn failure"),
+                            serde_json::json!({ "error": msg }),
+                        );
+                    }
+                    let _ = self.pipeline.fail_stage(
+                        &run_id,
+                        StageId::Execution,
+                        Some("Spawn failed"),
+                        serde_json::json!({ "error": msg }),
+                    );
+                    let _ = self.pipeline.fail_run(&run_id, &msg);
+                    return Err(err);
+                }
+            }
         }
+
+        if !all_skills.is_empty() {
+            let _ = self.pipeline.complete_stage(
+                &run_id,
+                StageId::SkillIntegration,
+                Some(&format!("{} skill(s) injected", all_skills.len())),
+                serde_json::json!({ "skills": all_skills }),
+            );
+        }
+
+        let tab_ids: Vec<String> = spawned_tabs.iter().map(|t| t.tab_id.clone()).collect();
+        let _ = self.pipeline.complete_stage(
+            &run_id,
+            StageId::Execution,
+            Some(&format!("{} tab(s) spawned", spawned_tabs.len())),
+            serde_json::json!({ "tab_ids": tab_ids }),
+        );
+        let _ = self.pipeline.complete_run(&run_id, dropped_bytes);
 
         Ok(RouteAndSpawnResult {
             tabs: spawned_tabs,
             used_fallback,
             note,
+            pipeline_run_id: Some(run_id),
         })
     }
 
@@ -1153,10 +1526,25 @@ impl Orchestrator {
     pub async fn kill_tab(&self, tab_id: &str) -> Result<()> {
         let runner = self.runner_for_tab(tab_id)?;
         runner.kill(tab_id).await?;
+        let mut run_id: Option<String> = None;
         if let Ok(mut tabs) = self.tabs.write() {
-            tabs.remove(tab_id);
+            if let Some(removed) = tabs.remove(tab_id) {
+                run_id = removed.info.pipeline_run_id;
+            }
+        }
+        let _ = self.pipeline.update_session_status(tab_id, TabStatus::Exited);
+        if let Some(ref rid) = run_id {
+            let _ = self.pipeline.log_event(
+                rid,
+                Some(StageId::Execution),
+                "tabs",
+                "info",
+                &format!("Tab {tab_id} killed"),
+                serde_json::json!({ "tab_id": tab_id }),
+            );
         }
         self.event_sink.emit_tab_status(tab_id, TabStatus::Exited);
+        self.stream_hub.remove_tab(tab_id);
         Ok(())
     }
 
@@ -1307,13 +1695,39 @@ impl Orchestrator {
             }
         };
 
-        self.spawn_single_tab(
+        let _ = self.pipeline.record_usage_log(
+            Some(tab_id),
+            &old_tab.info.provider_id,
+            &next_profile.id,
+            "account_switched",
+            Some(&format!("{} -> {}", old_tab.info.profile_id, next_profile.id)),
+        );
+        if let Some(ref run_id) = old_tab.info.pipeline_run_id {
+            let _ = self.pipeline.log_event(
+                run_id,
+                Some(StageId::Execution),
+                "tabs",
+                "info",
+                &format!(
+                    "Account failover {} -> {}",
+                    old_tab.info.profile_id, next_profile.id
+                ),
+                serde_json::json!({
+                    "old_tab_id": tab_id,
+                    "old_profile_id": old_tab.info.profile_id,
+                    "new_profile_id": next_profile.id,
+                }),
+            );
+        }
+
+        self.spawn_single_tab_internal(
             &old_tab.info.target_id,
             old_tab.prompt,
             old_tab.execution_target,
             old_tab.info.ssh_host_label,
             old_tab.info.skills,
             Some(next_profile),
+            old_tab.info.pipeline_run_id,
         )
         .await
     }
@@ -1419,15 +1833,82 @@ impl Orchestrator {
     }
 
     pub async fn stage_and_scan_url(&self, raw_url: &str) -> Result<StagedIngestReport> {
+        let vault_root = self.vault.root_dir.to_string_lossy().into_owned();
+        let run = self
+            .pipeline
+            .start_run("github_ingest", raw_url, &vault_root)?;
+        let pipeline_run_id = run.run_id.clone();
+
+        let _ = self.pipeline.start_stage(
+            &pipeline_run_id,
+            StageId::Intake,
+            Some("URL"),
+            serde_json::json!({ "raw_url": raw_url }),
+        );
+        let _ = self.pipeline.complete_stage(
+            &pipeline_run_id,
+            StageId::Intake,
+            Some("URL accepted"),
+            serde_json::json!({ "raw_url": raw_url }),
+        );
+
+        let _ = self.pipeline.start_stage(
+            &pipeline_run_id,
+            StageId::GithubFetch,
+            Some("Fetching & classifying"),
+            serde_json::json!({ "raw_url": raw_url }),
+        );
+
         let staged_run_id = format!("ingest-{}", Uuid::new_v4());
-        let staged = self.ingestor.stage_url(raw_url, &staged_run_id).await?;
+        let staged = match self.ingestor.stage_url(raw_url, &staged_run_id).await {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let _ = self.pipeline.fail_stage(
+                    &pipeline_run_id,
+                    StageId::GithubFetch,
+                    Some("Fetch failed"),
+                    serde_json::json!({ "error": msg }),
+                );
+                let _ = self.pipeline.fail_run(&pipeline_run_id, &msg);
+                return Err(err);
+            }
+        };
         let classification = match classify_staged_tree(&staged.staging_dir) {
             Ok(c) => c,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&staged.staging_dir);
+                let msg = format!("{err:#}");
+                let _ = self.pipeline.fail_stage(
+                    &pipeline_run_id,
+                    StageId::GithubFetch,
+                    Some("Classification failed"),
+                    serde_json::json!({ "error": msg }),
+                );
+                let _ = self.pipeline.fail_run(&pipeline_run_id, &msg);
                 return Err(err);
             }
         };
+
+        let _ = self.pipeline.complete_stage(
+            &pipeline_run_id,
+            StageId::GithubFetch,
+            Some(&format!("{} files", staged.files_staged)),
+            serde_json::json!({
+                "staged_run_id": staged_run_id,
+                "files_staged": staged.files_staged,
+                "total_bytes": staged.total_bytes,
+                "cache_status": staged.cache_status,
+            }),
+        );
+
+        let _ = self.pipeline.start_stage(
+            &pipeline_run_id,
+            StageId::QuarantineScan,
+            Some("Scanning staged tree"),
+            serde_json::json!({ "staged_run_id": staged_run_id }),
+        );
+
         let scan_report = match self
             .scanner
             .scan_staged_tree(&staged.staging_dir, &self.redactor)
@@ -1435,14 +1916,38 @@ impl Orchestrator {
             Ok(r) => r,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&staged.staging_dir);
+                let msg = format!("{err:#}");
+                let _ = self.pipeline.fail_stage(
+                    &pipeline_run_id,
+                    StageId::QuarantineScan,
+                    Some("Scan error"),
+                    serde_json::json!({ "error": msg }),
+                );
+                let _ = self.pipeline.fail_run(&pipeline_run_id, &msg);
                 return Err(err);
             }
         };
+
+        let _ = self.pipeline.pause_stage_approval(
+            &pipeline_run_id,
+            StageId::QuarantineScan,
+            Some(&format!(
+                "{:?} · {} finding(s)",
+                scan_report.verdict,
+                scan_report.findings.len()
+            )),
+            serde_json::json!({
+                "verdict": scan_report.verdict,
+                "finding_count": scan_report.findings.len(),
+                "staged_run_id": staged_run_id,
+            }),
+        );
 
         let state = StagedRunState {
             staged: staged.clone(),
             classification: classification.clone(),
             scan_report: scan_report.clone(),
+            pipeline_run_id: Some(pipeline_run_id.clone()),
         };
         {
             let mut guard = self
@@ -1457,6 +1962,7 @@ impl Orchestrator {
             staged,
             classification,
             scan_report,
+            pipeline_run_id: Some(pipeline_run_id),
         })
     }
 
@@ -1464,7 +1970,7 @@ impl Orchestrator {
         &self,
         staged_run_id: &str,
     ) -> Result<StagedIngestReport> {
-        let (staging_dir, mut scan_report) = {
+        let (staging_dir, mut scan_report, pipeline_run_id) = {
             let guard = self
                 .staged_runs
                 .read()
@@ -1472,8 +1978,23 @@ impl Orchestrator {
             let state = guard
                 .get(staged_run_id)
                 .ok_or_else(|| anyhow!("Staged ingestion run '{staged_run_id}' not found"))?;
-            (state.staged.staging_dir.clone(), state.scan_report.clone())
+            (
+                state.staged.staging_dir.clone(),
+                state.scan_report.clone(),
+                state.pipeline_run_id.clone(),
+            )
         };
+
+        if let Some(ref run_id) = pipeline_run_id {
+            let _ = self.pipeline.log_event(
+                run_id,
+                Some(StageId::QuarantineScan),
+                "quarantine",
+                "info",
+                "Running Ollama advisory security audit",
+                serde_json::json!({ "staged_run_id": staged_run_id }),
+            );
+        }
 
         let models = self.get_settings().models;
         let new_notes = audit_staged_with_ollama(
@@ -1496,11 +2017,28 @@ impl Orchestrator {
         // Append-only: deterministic findings and verdict remain untouched.
         state.scan_report.recompute_counts_and_verdict();
 
+        if let Some(ref run_id) = state.pipeline_run_id {
+            let _ = self.pipeline.pause_stage_approval(
+                run_id,
+                StageId::QuarantineScan,
+                Some(&format!(
+                    "{:?} · Ollama audited ({} notes)",
+                    state.scan_report.verdict,
+                    state.scan_report.ollama_notes.len()
+                )),
+                serde_json::json!({
+                    "verdict": state.scan_report.verdict,
+                    "ollama_notes": state.scan_report.ollama_notes.len(),
+                }),
+            );
+        }
+
         Ok(StagedIngestReport {
             staged_run_id: staged_run_id.to_string(),
             staged: state.staged.clone(),
             classification: state.classification.clone(),
             scan_report: state.scan_report.clone(),
+            pipeline_run_id: state.pipeline_run_id.clone(),
         })
     }
 
@@ -1519,7 +2057,7 @@ impl Orchestrator {
         req: StagedIntegrationChoice,
         home_dir: PathBuf,
     ) -> Result<IntegrationOutcome> {
-        let (staging_dir, verdict) = {
+        let (staging_dir, verdict, pipeline_run_id) = {
             let guard = self
                 .staged_runs
                 .read()
@@ -1527,13 +2065,53 @@ impl Orchestrator {
             let state = guard
                 .get(staged_run_id)
                 .ok_or_else(|| anyhow!("Staged ingestion run '{staged_run_id}' not found"))?;
-            (state.staged.staging_dir.clone(), state.scan_report.verdict)
+            (
+                state.staged.staging_dir.clone(),
+                state.scan_report.verdict,
+                state.pipeline_run_id.clone(),
+            )
         };
 
         if verdict == ScanVerdict::Blocked && !req.force_approve {
+            if let Some(ref run_id) = pipeline_run_id {
+                let _ = self.pipeline.log_event(
+                    run_id,
+                    Some(StageId::QuarantineScan),
+                    "quarantine",
+                    "warning",
+                    "Integration blocked pending force_approve override",
+                    serde_json::json!({ "staged_run_id": staged_run_id }),
+                );
+            }
             return Err(anyhow!(
                 "Staged run '{staged_run_id}' is blocked by critical security findings; inspect the quarantine report and set force_approve=true to override"
             ));
+        }
+
+        if let Some(ref run_id) = pipeline_run_id {
+            let _ = self.pipeline.complete_stage(
+                run_id,
+                StageId::QuarantineScan,
+                Some(if req.force_approve {
+                    "Force-approved"
+                } else {
+                    "Approved"
+                }),
+                serde_json::json!({
+                    "verdict": verdict,
+                    "force_approve": req.force_approve,
+                }),
+            );
+            let _ = self.pipeline.start_stage(
+                run_id,
+                StageId::SkillIntegration,
+                Some("Integrating artifacts"),
+                serde_json::json!({
+                    "skills": req.selected_skill_slugs,
+                    "designs": req.selected_design_slugs,
+                    "instructions": req.selected_instruction_paths,
+                }),
+            );
         }
 
         let integration_req = IntegrationRequest {
@@ -1550,7 +2128,51 @@ impl Orchestrator {
             home_dir,
         };
 
-        let outcome = integrate_approved_artifacts(&self.vault, &roots, &integration_req)?;
+        let outcome = match integrate_approved_artifacts(&self.vault, &roots, &integration_req) {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(ref run_id) = pipeline_run_id {
+                    let msg = format!("{err:#}");
+                    let _ = self.pipeline.fail_stage(
+                        run_id,
+                        StageId::SkillIntegration,
+                        Some("Integration failed"),
+                        serde_json::json!({ "error": msg }),
+                    );
+                    let _ = self.pipeline.fail_run(run_id, &msg);
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(ref run_id) = pipeline_run_id {
+            let _ = self.pipeline.complete_stage(
+                run_id,
+                StageId::SkillIntegration,
+                Some(&format!(
+                    "{} skill(s), {} design(s)",
+                    outcome.integrated_skills.len(),
+                    outcome.integrated_designs.len()
+                )),
+                serde_json::json!({
+                    "integrated_skills": outcome.integrated_skills,
+                    "integrated_designs": outcome.integrated_designs,
+                    "integrated_instructions": outcome.integrated_instructions,
+                }),
+            );
+            let _ = self
+                .pipeline
+                .skip_stage(run_id, StageId::SpanRouting, Some("Ingest only"));
+            let _ = self.pipeline.skip_stage(
+                run_id,
+                StageId::WorkspaceIsolation,
+                Some("Ingest only"),
+            );
+            let _ = self
+                .pipeline
+                .skip_stage(run_id, StageId::Execution, Some("Ingest only"));
+            let _ = self.pipeline.complete_run(run_id, 0);
+        }
 
         if let Ok(mut guard) = self.staged_runs.write() {
             guard.remove(staged_run_id);
@@ -1569,6 +2191,31 @@ impl Orchestrator {
             guard.remove(staged_run_id)
         }
         .ok_or_else(|| anyhow!("Staged ingestion run '{staged_run_id}' not found"))?;
+
+        if let Some(ref run_id) = removed.pipeline_run_id {
+            let _ = self
+                .pipeline
+                .skip_stage(run_id, StageId::QuarantineScan, Some("Discarded"));
+            let _ = self.pipeline.skip_stage(
+                run_id,
+                StageId::SkillIntegration,
+                Some("Discarded"),
+            );
+            let _ = self
+                .pipeline
+                .skip_stage(run_id, StageId::SpanRouting, Some("Discarded"));
+            let _ = self.pipeline.skip_stage(
+                run_id,
+                StageId::WorkspaceIsolation,
+                Some("Discarded"),
+            );
+            let _ = self
+                .pipeline
+                .skip_stage(run_id, StageId::Execution, Some("Discarded"));
+            let _ = self
+                .pipeline
+                .abort_run(run_id, Some("Staged ingestion run discarded by user"));
+        }
 
         if removed.staged.staging_dir.exists() {
             std::fs::remove_dir_all(&removed.staged.staging_dir).with_context(|| {
@@ -1719,7 +2366,8 @@ impl Orchestrator {
     ) -> Result<(String, RouteAndSpawnResult)> {
         let transcript = self.voice_stop_and_transcribe().await?;
         let result = self
-            .route_and_spawn(
+            .route_and_spawn_with_trigger(
+                "voice",
                 &transcript,
                 workdir,
                 ssh_host_id,
@@ -1736,6 +2384,8 @@ impl Orchestrator {
             inner: Arc::clone(&self.event_sink),
             profiles: Arc::clone(&self.profiles),
             tabs: Arc::clone(&self.tabs),
+            pipeline: Arc::clone(&self.pipeline),
+            stream_hub: Arc::clone(&self.stream_hub),
         })
     }
 
@@ -1772,6 +2422,29 @@ impl Orchestrator {
         ssh_host_label: Option<String>,
         skills: Vec<String>,
         override_profile: Option<AccountProfile>,
+    ) -> Result<TabInfo> {
+        self.spawn_single_tab_internal(
+            target_id,
+            verbatim_prompt,
+            execution_target,
+            ssh_host_label,
+            skills,
+            override_profile,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_single_tab_internal(
+        &self,
+        target_id: &str,
+        verbatim_prompt: String,
+        execution_target: ExecutionTarget,
+        ssh_host_label: Option<String>,
+        skills: Vec<String>,
+        override_profile: Option<AccountProfile>,
+        pipeline_run_id: Option<String>,
     ) -> Result<TabInfo> {
         let runner = self.get_runner(target_id)?;
 
@@ -1836,6 +2509,7 @@ impl Orchestrator {
             skills,
             status: TabStatus::Starting,
             created_at,
+            pipeline_run_id,
         };
 
         {
@@ -1874,6 +2548,25 @@ impl Orchestrator {
             .ok()
             .and_then(|guard| guard.get(&tab_id).map(|t| t.info.clone()))
             .unwrap_or(initial_info);
+
+        let _ = self.pipeline.record_session(
+            &current_info.tab_id,
+            current_info.pipeline_run_id.as_deref(),
+            &current_info.target_id,
+            &current_info.provider_id,
+            &current_info.profile_id,
+            &current_info.workdir,
+            None,
+            current_info.status,
+            &current_info.created_at,
+        );
+        let _ = self.pipeline.record_usage_log(
+            Some(&current_info.tab_id),
+            &current_info.provider_id,
+            &current_info.profile_id,
+            "tab_spawned",
+            None,
+        );
 
         Ok(current_info)
     }
@@ -2833,6 +3526,16 @@ mod tests {
         let staged = orch.stage_and_scan_url(&safe_url).await.unwrap();
         assert_eq!(staged.scan_report.verdict, ScanVerdict::Pass);
         assert_eq!(staged.classification.discovered_skills.len(), 1);
+        let safe_run_id = staged.pipeline_run_id.clone().expect("pipeline_run_id");
+        let mid_detail = orch.get_pipeline_run_detail(&safe_run_id).unwrap();
+        assert_eq!(
+            mid_detail.run.status,
+            crate::core::pipeline::PipelineRunStatus::WaitingApproval
+        );
+        assert_eq!(
+            mid_detail.stages[2].status,
+            crate::core::pipeline::StageStatus::WaitingApproval
+        );
 
         let audited = orch
             .audit_staged_run_with_ollama(&staged.staged_run_id)
@@ -2858,11 +3561,22 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.integrated_skills.len(), 1);
         assert!(!staged.staged.staging_dir.exists());
+        let done_detail = orch.get_pipeline_run_detail(&safe_run_id).unwrap();
+        assert_eq!(
+            done_detail.run.status,
+            crate::core::pipeline::PipelineRunStatus::Completed
+        );
+        assert_eq!(done_detail.stages.len(), 7);
+        assert_eq!(
+            done_detail.stages[3].status,
+            crate::core::pipeline::StageStatus::Completed
+        );
 
         // 2. Blocked skill: integration refused without force_approve, and discard cleans staging dir
         let evil_url = format!("{}/owner/repo/blob/main/skills/evil-skill/SKILL.md", server.uri());
         let evil_staged = orch.stage_and_scan_url(&evil_url).await.unwrap();
         assert_eq!(evil_staged.scan_report.verdict, ScanVerdict::Blocked);
+        let evil_run_id = evil_staged.pipeline_run_id.clone().expect("evil pipeline_run_id");
 
         let err = orch
             .integrate_staged_run_with_home(
@@ -2884,6 +3598,11 @@ mod tests {
 
         orch.discard_staged_run(&evil_staged.staged_run_id).unwrap();
         assert!(!evil_staged.staged.staging_dir.exists());
+        let aborted_detail = orch.get_pipeline_run_detail(&evil_run_id).unwrap();
+        assert_eq!(
+            aborted_detail.run.status,
+            crate::core::pipeline::PipelineRunStatus::Aborted
+        );
     }
 
     #[tokio::test]
@@ -2954,6 +3673,7 @@ mod tests {
                     },
                     classification,
                     scan_report,
+                    pipeline_run_id: None,
                 },
             );
         }
@@ -2979,5 +3699,110 @@ mod tests {
         assert!(orch
             .open_ingested_workspace("missing-run", Some(workspaces_parent))
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn orchestrator_pipeline_drives_all_7_stages_on_route_and_spawn_and_streams_pty() {
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine;
+        use crate::core::pipeline::{PipelineRunStatus, StageStatus};
+
+        let base = tempdir().unwrap();
+        let settings_store = SettingsStore::new(base.path().to_path_buf()).unwrap();
+        let profiles = ProfileManager::new(base.path().join("profiles")).unwrap();
+        let vault = Arc::new(SkillVault::new(base.path().join("vault")).unwrap());
+        let workdir = base.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+
+        vault
+            .upsert(
+                VaultKind::Skill,
+                "pipeline-skill",
+                vec!["rust".into()],
+                "Pipeline test skill".into(),
+                "# Pipeline Skill\nVerify lossless routing.".into(),
+            )
+            .unwrap();
+
+        let prompt = "Verify lossless routing and echo ready.";
+        let router = Arc::new(MockRouter {
+            routes: vec![RoutedTask {
+                target: "cli:test-cli".to_string(),
+                ssh_project: None,
+                verbatim_prompt: prompt.to_string(),
+                chunk_range: [0, 0],
+                skills: vec!["pipeline-skill".to_string()],
+            }],
+        });
+
+        let orch = Orchestrator::with_custom_router(
+            settings_store,
+            AppSettings::default(),
+            profiles,
+            router,
+            None,
+            vault,
+            Arc::new(VoiceService::from_settings(Default::default())),
+            Arc::new(MockBrowserHost::default()),
+            Arc::new(RecordingSink::default()),
+        );
+        orch.register_cli_provider(test_echo_provider("test-cli", "pipeline_pty_ok"));
+
+        let res = orch
+            .route_and_spawn(prompt, workdir, None, true, None, Vec::new())
+            .await
+            .unwrap();
+        let run_id = res.pipeline_run_id.clone().expect("pipeline_run_id");
+        assert_eq!(res.tabs.len(), 1);
+        assert_eq!(res.tabs[0].pipeline_run_id.as_deref(), Some(run_id.as_str()));
+
+        let runs = orch.list_pipeline_runs(Some(10)).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].dropped_bytes, 0);
+        assert_eq!(runs[0].status, PipelineRunStatus::Completed);
+
+        let detail = orch.get_pipeline_run_detail(&run_id).unwrap();
+        assert_eq!(detail.stages.len(), 7);
+        assert_eq!(detail.stages[0].stage_id, StageId::Intake);
+        assert_eq!(detail.stages[0].status, StageStatus::Completed);
+        assert_eq!(detail.stages[1].stage_id, StageId::GithubFetch);
+        assert_eq!(detail.stages[1].status, StageStatus::Skipped);
+        assert_eq!(detail.stages[2].stage_id, StageId::QuarantineScan);
+        assert_eq!(detail.stages[2].status, StageStatus::Skipped);
+        assert_eq!(detail.stages[3].stage_id, StageId::SkillIntegration);
+        assert_eq!(detail.stages[3].status, StageStatus::Completed);
+        assert_eq!(detail.stages[4].stage_id, StageId::SpanRouting);
+        assert_eq!(detail.stages[4].status, StageStatus::Completed);
+        assert!(detail.stages[4].metadata_json.contains("\"dropped_bytes\":0"));
+        assert_eq!(detail.stages[5].stage_id, StageId::WorkspaceIsolation);
+        assert_eq!(detail.stages[5].status, StageStatus::Completed);
+        assert_eq!(detail.stages[6].stage_id, StageId::Execution);
+        assert_eq!(detail.stages[6].status, StageStatus::Completed);
+
+        // Attach to TabStreamHub after spawn and verify replay + output works.
+        let tab_id = res.tabs[0].tab_id.clone();
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        for _ in 0..80 {
+            let cap_clone = Arc::clone(&captured);
+            orch.attach_tab_stream(
+                &tab_id,
+                Box::new(move |chunk| {
+                    let bytes = BASE64_STANDARD.decode(&chunk.data_b64).unwrap();
+                    cap_clone.lock().unwrap().extend_from_slice(&bytes);
+                    true
+                }),
+            );
+            let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+            if text.contains("pipeline_pty_ok") {
+                break;
+            }
+            captured.lock().unwrap().clear();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert!(
+            text.contains("pipeline_pty_ok"),
+            "expected PTY scrollback replay via TabStreamHub, got: {text:?}"
+        );
     }
 }

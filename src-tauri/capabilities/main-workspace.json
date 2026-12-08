@@ -70,6 +70,10 @@
     "allow-remove-api-provider",
     "allow-register-browser-provider",
     "allow-remove-browser-provider",
-    "allow-open-browser-login"
+    "allow-open-browser-login",
+    "allow-attach-tab-stream",
+    "allow-subscribe-pipeline",
+    "allow-list-pipeline-runs",
+    "allow-get-pipeline-run-detail"
   ]
 }

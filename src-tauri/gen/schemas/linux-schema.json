@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the attach_tab_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-attach-tab-stream",
+          "markdownDescription": "Enables the attach_tab_stream command without any pre-configured scope."
+        },
+        {
           "description": "Enables the audit_staged_run_with_ollama command without any pre-configured scope.",
           "type": "string",
           "const": "allow-audit-staged-run-with-ollama",
@@ -231,6 +237,12 @@
           "markdownDescription": "Enables the get_default_workdir command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_pipeline_run_detail command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-pipeline-run-detail",
+          "markdownDescription": "Enables the get_pipeline_run_detail command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_secret_metadata command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-secret-metadata",
@@ -277,6 +289,12 @@
           "type": "string",
           "const": "allow-list-ollama-models",
           "markdownDescription": "Enables the list_ollama_models command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_pipeline_runs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-pipeline-runs",
+          "markdownDescription": "Enables the list_pipeline_runs command without any pre-configured scope."
         },
         {
           "description": "Enables the list_profiles command without any pre-configured scope.",
@@ -423,6 +441,12 @@
           "markdownDescription": "Enables the stage_and_scan_url command without any pre-configured scope."
         },
         {
+          "description": "Enables the subscribe_pipeline command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-subscribe-pipeline",
+          "markdownDescription": "Enables the subscribe_pipeline command without any pre-configured scope."
+        },
+        {
           "description": "Enables the switch_tab_account command without any pre-configured scope.",
           "type": "string",
           "const": "allow-switch-tab-account",
@@ -513,6 +537,12 @@
           "markdownDescription": "Enables the write_tab_input command without any pre-configured scope."
         },
         {
+          "description": "Denies the attach_tab_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-attach-tab-stream",
+          "markdownDescription": "Denies the attach_tab_stream command without any pre-configured scope."
+        },
+        {
           "description": "Denies the audit_staged_run_with_ollama command without any pre-configured scope.",
           "type": "string",
           "const": "deny-audit-staged-run-with-ollama",
@@ -567,6 +597,12 @@
           "markdownDescription": "Denies the get_default_workdir command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_pipeline_run_detail command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-pipeline-run-detail",
+          "markdownDescription": "Denies the get_pipeline_run_detail command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_secret_metadata command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-secret-metadata",
@@ -613,6 +649,12 @@
           "type": "string",
           "const": "deny-list-ollama-models",
           "markdownDescription": "Denies the list_ollama_models command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_pipeline_runs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-pipeline-runs",
+          "markdownDescription": "Denies the list_pipeline_runs command without any pre-configured scope."
         },
         {
           "description": "Denies the list_profiles command without any pre-configured scope.",
@@ -757,6 +799,12 @@
           "type": "string",
           "const": "deny-stage-and-scan-url",
           "markdownDescription": "Denies the stage_and_scan_url command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the subscribe_pipeline command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-subscribe-pipeline",
+          "markdownDescription": "Denies the subscribe_pipeline command without any pre-configured scope."
         },
         {
           "description": "Denies the switch_tab_account command without any pre-configured scope.",

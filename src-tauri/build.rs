@@ -67,6 +67,10 @@ fn main() {
             "register_browser_provider",
             "remove_browser_provider",
             "open_browser_login",
+            "attach_tab_stream",
+            "subscribe_pipeline",
+            "list_pipeline_runs",
+            "get_pipeline_run_detail",
         ]),
     );
     tauri_build::try_build(attrs).expect("failed to run tauri-build");

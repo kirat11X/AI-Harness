@@ -1,4 +1,5 @@
 pub mod github_ingest;
+pub mod pipeline;
 pub mod profile;
 pub mod redactor;
 pub mod router;

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { AccountSwitchBanner } from './AccountSwitchBanner';
 import { BrowserToolbar } from './BrowserToolbar';
+import { decodeBase64Bytes, tauriApi } from '../lib/tauri';
 import {
   TAB_STATUS_STYLES,
   type AccountProfile,
@@ -44,11 +45,6 @@ interface TerminalPaneProps {
     sshHostId: string | null;
   }) => Promise<string>;
   onContinueInCommandBar?: (tabId: string) => void;
-  registerOutputSink: (
-    tabId: string,
-    writer: (bytes: Uint8Array) => void
-  ) => void;
-  unregisterOutputSink: (tabId: string) => void;
 }
 
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
@@ -65,8 +61,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onOpenBrowserLogin,
   onSaveResearchToVault,
   onContinueInCommandBar,
-  registerOutputSink,
-  unregisterOutputSink,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -204,16 +198,34 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
     observer.observe(container);
 
-    registerOutputSink(tab.tab_id, (bytes) => {
-      terminal.write(bytes);
-    });
+    let cancelled = false;
+    let unlistenStream: (() => void) | null = null;
+    void tauriApi
+      .attachTabStream(tab.tab_id, (pkt) => {
+        if (cancelled) return;
+        try {
+          terminal.write(decodeBase64Bytes(pkt.data_b64));
+        } catch {
+          // Ignore malformed base64 chunk
+        }
+      })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenStream = unlisten;
+        }
+      })
+      .catch(() => {});
 
     requestAnimationFrame(() => {
       fitAndSync();
     });
 
     return () => {
-      unregisterOutputSink(tab.tab_id);
+      cancelled = true;
+      unlistenStream?.();
+      unlistenStream = null;
       observer.disconnect();
       dataDisposable.dispose();
       webglAddon?.dispose();
@@ -221,7 +233,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [tab.kind, tab.tab_id, registerOutputSink, unregisterOutputSink]);
+  }, [tab.kind, tab.tab_id]);
 
   // Refit & focus when switching back to this tab OR returning from Settings view
   useEffect(() => {

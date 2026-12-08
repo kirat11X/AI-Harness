@@ -7,8 +7,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
 use secrecy::SecretString;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -18,6 +16,9 @@ use zeroize::Zeroize;
 
 use crate::config::{AppSettings, SettingsStore, SshHostConfig};
 use crate::core::github_ingest::IntegrationOutcome;
+use crate::core::pipeline::{
+    PipelineEventPayload, PipelineRunDetail, PipelineRunSummary, PtyChunkPayload,
+};
 use crate::core::profile::{
     discover_system_browser_accounts, AccountProfile, DiscoveredBrowserAccount, ProfileManager,
 };
@@ -37,12 +38,6 @@ use crate::orchestrator::{
 };
 
 const EXTRACT_MARKER: &str = "__AI_HARNESS_MD__\n";
-
-#[derive(Clone, Serialize)]
-struct TabOutputPayload {
-    tab_id: String,
-    data_b64: String,
-}
 
 #[derive(Clone, Serialize)]
 struct TabStatusPayload {
@@ -231,13 +226,7 @@ impl TauriEventSink {
 }
 
 impl EventSink for TauriEventSink {
-    fn emit_pty_output(&self, tab_id: &str, data: &[u8]) {
-        let payload = TabOutputPayload {
-            tab_id: tab_id.to_string(),
-            data_b64: BASE64_STANDARD.encode(data),
-        };
-        let _ = self.app.emit("tab:output", payload);
-    }
+    fn emit_pty_output(&self, _tab_id: &str, _data: &[u8]) {}
 
     fn emit_limit_reached(&self, event: LimitReachedEvent) {
         let _ = self.app.emit("tab:limit_reached", event);
@@ -1529,6 +1518,45 @@ async fn open_browser_login(
     Ok(tab)
 }
 
+#[tauri::command]
+async fn attach_tab_stream(
+    orch: State<'_, Orchestrator>,
+    tab_id: String,
+    on_output: tauri::ipc::Channel<PtyChunkPayload>,
+) -> Result<(), String> {
+    orch.attach_tab_stream(
+        &tab_id,
+        Box::new(move |chunk| on_output.send(chunk.clone()).is_ok()),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn subscribe_pipeline(
+    orch: State<'_, Orchestrator>,
+    run_id: Option<String>,
+    on_event: tauri::ipc::Channel<PipelineEventPayload>,
+) -> Result<(), String> {
+    orch.subscribe_pipeline(run_id, Box::new(move |event| on_event.send(event).is_ok()));
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_pipeline_runs(
+    orch: State<'_, Orchestrator>,
+    limit: Option<usize>,
+) -> Result<Vec<PipelineRunSummary>, String> {
+    orch.list_pipeline_runs(limit).map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_pipeline_run_detail(
+    orch: State<'_, Orchestrator>,
+    run_id: String,
+) -> Result<PipelineRunDetail, String> {
+    orch.get_pipeline_run_detail(&run_id).map_err(err_str)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(
@@ -1682,6 +1710,10 @@ pub fn run() {
             register_browser_provider,
             remove_browser_provider,
             open_browser_login,
+            attach_tab_stream,
+            subscribe_pipeline,
+            list_pipeline_runs,
+            get_pipeline_run_detail,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AI Harness application");

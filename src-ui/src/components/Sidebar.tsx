@@ -18,20 +18,25 @@ import {
   Settings,
   Terminal,
   UserPlus,
+  Workflow,
   X,
 } from 'lucide-react';
 import {
   TAB_STATUS_STYLES,
   type AccountProfile,
+  type PipelineRunStatus,
   type ProviderInfo,
   type SshHostConfig,
   type TabInfo,
   type VoiceStatusInfo,
 } from '../types/harness';
 
+export type AppView = 'workspace' | 'pipeline' | 'settings';
+
 interface SidebarProps {
-  activeView: 'workspace' | 'settings';
-  onSelectView: (view: 'workspace' | 'settings') => void;
+  activeView: AppView;
+  onSelectView: (view: AppView) => void;
+  activePipelineStatus?: PipelineRunStatus | null;
   workspaces: string[];
   activeWorkdir: string;
   onSelectWorkdir: (path: string) => void;
@@ -74,6 +79,7 @@ function shortenPath(path: string): string {
 export const Sidebar: React.FC<SidebarProps> = ({
   activeView,
   onSelectView,
+  activePipelineStatus = null,
   workspaces,
   activeWorkdir,
   onSelectWorkdir,
@@ -303,32 +309,60 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Workspace | Settings View Switcher */}
+      {/* Workspace | Pipeline | Settings View Switcher */}
       <div className="px-2.5 pt-2.5 pb-1 shrink-0">
-        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#0d0f12] border border-[#232730]">
+        <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#0d0f12] border border-[#232730]">
           <button
             type="button"
             onClick={() => onSelectView('workspace')}
-            className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1 py-1.5 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
               activeView === 'workspace'
                 ? 'bg-[#1a1e26] text-white border border-[#2e3440]'
                 : 'text-[#9ca3af] hover:text-white border border-transparent'
             }`}
           >
-            <LayoutGrid className="w-3.5 h-3.5 text-[#3b82f6]" />
-            Workspace
+            <LayoutGrid className="w-3.5 h-3.5 text-[#3b82f6] shrink-0" />
+            <span className="truncate">Workspace</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectView('pipeline')}
+            className={`relative inline-flex items-center justify-center gap-1 py-1.5 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              activeView === 'pipeline'
+                ? 'bg-[#1a1e26] text-white border border-[#2e3440]'
+                : 'text-[#9ca3af] hover:text-white border border-transparent'
+            }`}
+            title="Live Pipeline DAG & Telemetry"
+          >
+            <Workflow className="w-3.5 h-3.5 text-[#10b981] shrink-0" />
+            <span className="truncate">Pipeline</span>
+            {(activePipelineStatus === 'running' ||
+              activePipelineStatus === 'waiting_approval') && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  activePipelineStatus === 'waiting_approval'
+                    ? 'bg-[#f59e0b] animate-pulse'
+                    : 'bg-[#10b981] animate-pulse'
+                }`}
+                title={
+                  activePipelineStatus === 'waiting_approval'
+                    ? 'Pipeline waiting for quarantine approval'
+                    : 'Pipeline run active'
+                }
+              />
+            )}
           </button>
           <button
             type="button"
             onClick={() => onSelectView('settings')}
-            className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1 py-1.5 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
               activeView === 'settings'
                 ? 'bg-[#1a1e26] text-white border border-[#2e3440]'
                 : 'text-[#9ca3af] hover:text-white border border-transparent'
             }`}
           >
-            <Settings className="w-3.5 h-3.5 text-[#38bdf8]" />
-            Settings
+            <Settings className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+            <span className="truncate">Settings</span>
           </button>
         </div>
       </div>
