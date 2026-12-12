@@ -54,6 +54,7 @@ moonshine-rs = { version = "0.2.9", default-features = false, optional = true }
 default = ["local-voice", "moonshine-voice"]
 local-voice = ["dep:whisper-rs", "dep:cpal"]
 moonshine-voice = ["dep:moonshine-rs"]
+custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
 tempfile = "3"

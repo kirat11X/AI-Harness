@@ -35,9 +35,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock LICENSE ./
 COPY src-tauri/ ./src-tauri/
 COPY --from=frontend /app/src-ui/dist ./src-ui/dist
+COPY --from=frontend /app/src-ui/isolation-dist ./src-ui/isolation-dist
 
 # Build release binary & compile unit tests
-RUN cargo build --release --manifest-path src-tauri/Cargo.toml
+RUN cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 
 # --- Stage 3: Minimal Linux Runtime / Artifact Image ---
 FROM debian:bookworm-slim AS runtime
