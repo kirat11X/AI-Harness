@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
+  ChevronsLeft,
+  ChevronsRight,
   Cpu,
   Download,
   ExternalLink,
@@ -76,6 +78,24 @@ function shortenPath(path: string): string {
   return `…/${parts.slice(-2).join('/')}`;
 }
 
+const SIDEBAR_WIDTH_STORAGE_KEY = 'ai-harness.sidebarWidth';
+const DEFAULT_SIDEBAR_WIDTH = 288;
+const EXTENDED_SIDEBAR_WIDTH = 460;
+const MIN_SIDEBAR_WIDTH = 260;
+const MAX_SIDEBAR_WIDTH = 640;
+
+function readInitialSidebarWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_SIDEBAR_WIDTH;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_SIDEBAR_WIDTH;
+    return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(parsed)));
+  } catch {
+    return DEFAULT_SIDEBAR_WIDTH;
+  }
+}
+
 export const Sidebar: React.FC<SidebarProps> = ({
   activeView,
   onSelectView,
@@ -124,6 +144,67 @@ export const Sidebar: React.FC<SidebarProps> = ({
     null
   );
   const [signingInKey, setSigningInKey] = useState<string | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
+  const [isResizing, setIsResizing] = useState(false);
+  const cleanupResizeRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    return () => {
+      cleanupResizeRef.current?.();
+    };
+  }, []);
+
+  const handleResizeMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    cleanupResizeRef.current?.();
+
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = 'col-resize';
+    setIsResizing(true);
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const maxWidth = Math.max(
+        MIN_SIDEBAR_WIDTH,
+        Math.min(MAX_SIDEBAR_WIDTH, Math.floor(window.innerWidth * 0.55))
+      );
+      const nextWidth = Math.min(
+        maxWidth,
+        Math.max(
+          MIN_SIDEBAR_WIDTH,
+          Math.round(startWidth + (moveEvent.clientX - startX))
+        )
+      );
+      setSidebarWidth(nextWidth);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.cursor = prevCursor;
+      setIsResizing(false);
+      cleanupResizeRef.current = null;
+    };
+
+    const handleMouseUp = () => {
+      cleanup();
+    };
+
+    cleanupResizeRef.current = cleanup;
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  const isExtended = sidebarWidth >= 400;
 
   const { localTabsByWorkdir, sshTabsByHostId } = useMemo(() => {
     const localMap = new Map<string, TabInfo[]>();
@@ -271,7 +352,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <aside className="w-72 shrink-0 h-full bg-[#13161b] border-r border-[#232730] flex flex-col select-none">
+    <aside
+      style={{ width: `${sidebarWidth}px` }}
+      className="relative shrink-0 h-full bg-[#13161b] border-r border-[#232730] flex flex-col select-none"
+    >
       {/* Brand Header */}
       <div className="h-12 px-3.5 border-b border-[#232730] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -288,6 +372,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() =>
+              setSidebarWidth(
+                isExtended ? DEFAULT_SIDEBAR_WIDTH : EXTENDED_SIDEBAR_WIDTH
+              )
+            }
+            title={
+              isExtended
+                ? 'Reset left column width (or drag right edge)'
+                : 'Extend left column to view full model & browser accounts (or drag right edge)'
+            }
+            aria-label={
+              isExtended
+                ? 'Reset left column width'
+                : 'Extend left column width'
+            }
+            className="inline-flex items-center justify-center p-1.5 rounded bg-[#1a1e26] hover:bg-[#232730] border border-[#232730] text-[#9ca3af] hover:text-white transition-colors cursor-pointer"
+          >
+            {isExtended ? (
+              <ChevronsLeft className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronsRight className="w-3.5 h-3.5" />
+            )}
+          </button>
           <button
             type="button"
             onClick={onNewTab}
@@ -780,7 +889,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     key={profile.id}
                     className="px-2 py-1.5 rounded-md bg-[#1a1e26] border border-[#232730] flex items-center justify-between gap-2"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span
                           className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -791,10 +900,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 : 'bg-[#6b7280]'
                           }`}
                         />
-                        <span className="text-[11px] font-medium text-white truncate">
+                        <span
+                          className="text-[11px] font-medium text-white truncate"
+                          title={`${profile.label} — ${profile.provider_id}`}
+                        >
                           {profile.label}
                         </span>
-                        <span className="text-[10px] font-mono text-[#6b7280] truncate">
+                        <span className="px-1.5 py-0.5 rounded bg-[#0d0f12] border border-[#232730] text-[10px] font-mono text-[#9ca3af] shrink-0">
                           {profile.provider_id}
                         </span>
                       </div>
@@ -905,6 +1017,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span>{voiceStatus.recording ? 'Listening' : 'Voice'}</span>
         </button>
       </div>
+
+      {/* Drag-resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        onMouseDown={handleResizeMouseDown}
+        onDoubleClick={() => setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
+        title="Drag to resize left column (double-click to reset)"
+        className={`absolute top-0 right-0 w-1.5 h-full cursor-col-resize z-20 transition-colors ${
+          isResizing ? 'bg-[#3b82f6]' : 'hover:bg-[#3b82f6]/50'
+        }`}
+      />
     </aside>
   );
 };
